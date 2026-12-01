@@ -25,7 +25,8 @@ from .extract import extract
 from .fetch import Fetcher
 
 log = logging.getLogger("engine.digest")
-VERSION = 1
+VERSION = 2                     # 2: adds why_it_matters + what_you_can_do (the "so what" for readers)
+MAX_TOKENS = 4000
 MAX_ARTICLES = 4
 PER_ARTICLE_CHARS = 4000
 
@@ -48,12 +49,35 @@ Rules:
 - If the material is too thin for {min_words} words, write less and set "enough_material": false. Never pad.
 - Sensitive stories (deaths, crime, conflict): factual and respectful, no graphic detail.
 
-Reply with JSON only:
+ALSO WRITE the "so what" for an ordinary reader (this app helps people see what news means for them and act on it):
+- why_it_matters: 2-3 plain sentences on who is affected and how (their money, work, health, travel, rights,
+  community). Reason only from the material; if the effect is uncertain, say so. No new facts or numbers.
+- what_you_can_do: 2-4 short, concrete, useful steps a reader could take (check, prepare, follow, discuss, share,
+  learn). Practical and safe. No financial, legal or medical instructions (say "talk to an adviser" instead),
+  no political persuasion, nothing that exploits a tragedy. For distant or purely informational news, sensible
+  steps are fine (follow updates, understand the context, support verified relief efforts).
+
+Return these fields (through the respond tool):
 {{"card_title": "max 70 characters, punchy, accurate, no clickbait",
   "dek": "one sentence, max 30 words, what happened and why it matters",
   "body": "the digest as plain paragraphs separated by blank lines",
   "key_points": ["3 to 5 short factual bullets"],
+  "why_it_matters": "2-3 sentences: what this means for ordinary people",
+  "what_you_can_do": ["2 to 4 short practical steps, each under 20 words"],
   "enough_material": true}}"""
+
+TAKEAWAYS_PROMPT = """This app helps people see what a news story means for them and act on it. Below is a digest
+of one story (already written from the reporting). Using ONLY what it says:
+- why_it_matters: 2-3 plain sentences on who is affected and how (money, work, health, travel, rights, community).
+  If the effect is uncertain, say so. No new facts or numbers.
+- what_you_can_do: 2-4 short, concrete, safe steps a reader could take, each under 20 words. No financial, legal
+  or medical instructions (suggest an adviser instead), no political persuasion, nothing that exploits a tragedy.
+
+STORY: {title}
+{body}
+
+Return these fields (through the respond tool):
+{{"why_it_matters": "...", "what_you_can_do": ["..."]}}"""
 
 
 def _words(text: str) -> int:
@@ -65,7 +89,7 @@ def eligible_query(now):
     st = db.stories.c
     return (select(st.id).where(
         or_(st.digest_status.is_(None), st.digest_status.in_(["pending", "stale"])),
-        st.digest_attempts < 3, st.tag_status == "done",
+        st.digest_attempts < 3, st.tag_status != "pending",      # rule tags are enough to write a digest
         or_(st.is_roundup.is_(None), st.is_roundup.is_(False)),
         st.updated_at >= now - timedelta(hours=S.settings.digest_window_hours))
         .order_by(st.source_count.desc(), st.postability.desc(), st.updated_at.desc()))
@@ -122,6 +146,7 @@ def _validate(raw: dict, arts: list[dict]) -> dict:
         "dek": str(raw.get("dek") or "").strip()[:300] or None,
         "body": body,
         "key_points": [str(k).strip()[:200] for k in (raw.get("key_points") or []) if str(k).strip()][:5],
+        **_takeaways(raw),
         "word_count": _words(body),
         "enough_material": bool(raw.get("enough_material", True)),
         "sources": [{"name": a["outlet"], "url": a["url"]} for a in arts],
@@ -129,6 +154,14 @@ def _validate(raw: dict, arts: list[dict]) -> dict:
         "version": VERSION,
     }
     return out
+
+
+def _takeaways(raw: dict) -> dict:
+    steps = raw.get("what_you_can_do") or []
+    if isinstance(steps, str):
+        steps = [s.strip(" -•") for s in steps.split("\n")]
+    return {"why_it_matters": str(raw.get("why_it_matters") or "").strip()[:700] or None,
+            "what_you_can_do": [str(s).strip()[:200] for s in steps if str(s).strip()][:4]}
 
 
 def _copied(body: str, arts: list[dict]) -> bool:
@@ -170,17 +203,17 @@ async def _write(fetcher: Fetcher, story_id: str) -> dict:
     if not arts or not any(a["text"] for a in arts):
         return _store(story_id, None, "skipped", "no article text available")
     prompt = _prompt(arts)
-    raw = await asyncio.to_thread(llm.complete_json, prompt, S.settings.digest_model, 1800)
+    raw = await asyncio.to_thread(llm.complete_json, prompt, S.settings.digest_model, MAX_TOKENS)
     dg = _validate(raw, arts)
     cfg = S.settings
     if dg["enough_material"] and kind == "full_text" and dg["word_count"] < cfg.digest_min_words * 0.8:
         raw = await asyncio.to_thread(llm.complete_json, prompt + f"\n\nYour previous draft had only "
                                       f"{dg['word_count']} words. The material supports {cfg.digest_min_words}+.",
-                                      cfg.digest_model, 1800)
+                                      cfg.digest_model, MAX_TOKENS)
         dg = _validate(raw, arts)
     if _copied(dg["body"], arts):
         raw = await asyncio.to_thread(llm.complete_json, prompt + "\n\nYour previous draft repeated source sentences "
-                                      "word for word. Rewrite every sentence in your own words.", cfg.digest_model, 1800)
+                                      "word for word. Rewrite every sentence in your own words.", cfg.digest_model, MAX_TOKENS)
         dg = _validate(raw, arts)
         if _copied(dg["body"], arts):
             return _store(story_id, None, "failed", "draft kept copying source text")
@@ -194,12 +227,24 @@ def _store(story_id: str, digest: dict | None, status: str, reason: str | None) 
     values = {"digest_status": status, "digest_at": db.utcnow()}
     if digest is not None:
         values["digest"] = digest
+        values["digest_version"] = digest.get("version", VERSION)
     elif reason:
         values["digest"] = {"error": reason}
     with db.get_engine().begin() as c:
         c.execute(db.stories.update().where(db.stories.c.id == story_id).values(**values))
     return {"story_id": story_id, "status": status, **({"reason": reason} if reason else {}),
             **({"word_count": digest["word_count"]} if digest else {})}
+
+
+def _failed_try(story_id: str, error: Exception) -> None:
+    """A try that errored (bad reply, network). Retried later; after the 3rd try the story is marked failed
+    with the reason, instead of sitting in "pending" forever."""
+    with db.get_engine().connect() as c:
+        attempts = c.execute(select(db.stories.c.digest_attempts).where(db.stories.c.id == story_id)).scalar() or 0
+    if attempts >= 3:
+        _store(story_id, None, "failed", f"writing failed 3 times ({type(error).__name__})")
+    else:
+        _store(story_id, None, "pending", None)
 
 
 async def generate_on_demand(fetcher: Fetcher, story_id: str) -> None:
@@ -213,30 +258,85 @@ async def generate_on_demand(fetcher: Fetcher, story_id: str) -> None:
         return
     except Exception as e:
         log.warning("on-demand digest failed for %s: %s", story_id, e)
-        _store(story_id, None, "pending", None)
+        _failed_try(story_id, e)
 
 
-async def digest_pending(fetcher: Fetcher, limit: int = 3) -> dict:
-    """Worker step: digest the best eligible stories, within the hourly budget."""
+async def add_takeaways(story_id: str) -> bool:
+    """Upgrade a version-1 digest with why_it_matters + what_you_can_do (one small call, body unchanged)."""
+    with db.get_engine().connect() as c:
+        r = c.execute(select(db.stories.c.digest, db.stories.c.headline).where(db.stories.c.id == story_id)).first()
+    dg = digest_json(r.digest) if r else None
+    if not dg or not dg.get("body"):
+        return False
+    raw = await asyncio.to_thread(llm.complete_json, TAKEAWAYS_PROMPT.format(
+        title=dg.get("card_title") or r.headline, body=dg["body"]), S.settings.digest_model, 1500)
+    tk = _takeaways(raw)
+    if not tk["why_it_matters"]:
+        return False
+    dg = {**dg, **tk, "version": VERSION}
+    with db.get_engine().begin() as c:
+        c.execute(db.stories.update().where(db.stories.c.id == story_id).values(digest=dg, digest_version=VERSION))
+    return True
+
+
+def upgrade_query(now):
+    st = db.stories.c
+    return (select(st.id).where(st.digest_status.in_(["done", "stale"]),
+                                or_(st.digest_version.is_(None), st.digest_version < VERSION),
+                                st.updated_at >= now - timedelta(hours=S.settings.digest_window_hours))
+            .order_by(st.source_count.desc(), st.updated_at.desc()))
+
+
+async def digest_pending(fetcher: Fetcher, limit: int | None = None) -> dict:
+    """Worker step: write digests for the best eligible stories (several at once), within the hourly budget.
+    When every recent story has one, upgrade older digests with the "so what" fields."""
     if not llm.available():
         return {"made": 0, "mode": "off"}
     if llm.paused():
         return {"made": 0, "mode": "paused"}
-    room = S.settings.digest_per_hour - made_last_hour()
+    cfg = S.settings
+    room = cfg.digest_per_hour - made_last_hour()
     if room <= 0:
         return {"made": 0, "mode": "budget_reached"}
+    limit = min(limit or cfg.digest_concurrency * 2, room)
+    now = db.utcnow()
     with db.get_engine().connect() as c:
-        ids = [r.id for r in c.execute(eligible_query(db.utcnow()).limit(min(limit, room))).all()]
-    made = []
-    for sid in ids:
-        try:
-            made.append(await generate(fetcher, sid))
-        except llm.LLMPaused:
-            break                                    # account problem: stop, nothing counted against stories
-        except Exception as e:                       # keep going; attempts cap retries at 3
-            log.warning("digest failed for %s: %s", sid, e)
-            _store(sid, None, "pending", None)
-    return {"made": sum(1 for m in made if m["status"] == "done"), "results": made}
+        ids = [r.id for r in c.execute(eligible_query(now).limit(limit)).all()]
+    sem = asyncio.Semaphore(cfg.digest_concurrency)
+    paused = False
+
+    async def one(sid):
+        nonlocal paused
+        async with sem:
+            if paused:
+                return None
+            try:
+                return await generate(fetcher, sid)
+            except llm.LLMPaused:
+                paused = True                        # account problem: stop, nothing counted against stories
+            except Exception as e:
+                log.warning("digest failed for %s: %s", sid, e)
+                _failed_try(sid, e)
+            return None
+
+    made = [m for m in await asyncio.gather(*(one(s) for s in ids)) if m]
+    out = {"made": sum(1 for m in made if m["status"] == "done"), "results": made}
+    if not ids and not paused:                       # queue empty: upgrade older digests (cheap call each)
+        with db.get_engine().connect() as c:
+            up = [r.id for r in c.execute(upgrade_query(now).limit(cfg.digest_concurrency * 2)).all()]
+
+        async def upgrade(sid):
+            async with sem:
+                try:
+                    return await add_takeaways(sid)
+                except Exception as e:
+                    log.warning("takeaways failed for %s: %s", sid, e)
+                    return False
+        res = await asyncio.gather(*(upgrade(s) for s in up))
+        out["upgraded"] = sum(1 for x in res if x)
+        if up:
+            out["results"] = [{"story_id": s, "status": "upgraded" if ok else "upgrade_failed"} for s, ok in zip(up, res)]
+    return out
 
 
 def mark_stale(conn, story_id: str) -> None:

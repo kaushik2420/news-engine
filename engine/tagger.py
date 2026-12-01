@@ -29,7 +29,7 @@ Headline: {headline}
 Reported by: {sources}
 Text: {text}
 
-Reply with JSON only:
+Return these fields (through the respond tool):
 {{"category": [], "news_type": "", "audience": [], "region": [], "tone": "", "shelf_life": "",
   "entities": [], "summary": "", "postability": 0, "angles": []}}"""
 
@@ -67,7 +67,7 @@ def validate(tags: dict, fallback_category: str | None = None) -> dict:
 def llm_tag(headline: str, summary: str, sources: list[str], text: str, fallback_category: str | None) -> dict:
     prompt = TAG_PROMPT.format(taxonomy=json.dumps(taxonomy()), headline=headline, sources=", ".join(sources),
                                text=(text or summary)[:4000])
-    raw = llm.complete_json(prompt, S.settings.tag_model, max_tokens=800)
+    raw = llm.complete_json(prompt, S.settings.tag_model, max_tokens=1500)
     return validate(raw, fallback_category)
 
 

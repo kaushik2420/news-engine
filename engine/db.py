@@ -88,6 +88,7 @@ stories = Table(
     Column("digest_status", String(16)),             # None | pending | working | done | stale | skipped | failed
     Column("digest_attempts", Integer, default=0),
     Column("digest_at", DateTime),
+    Column("digest_version", Integer),               # digest.VERSION it was written with (None = 1)
     Column("created_at", DateTime, default=utcnow),
 )
 
@@ -179,7 +180,7 @@ LATER_COLUMNS = {"stories": {"cat_text": "TEXT", "region_text": "TEXT", "audienc
                              "news_type": "VARCHAR(64)", "tone": "VARCHAR(32)", "shelf_life": "VARCHAR(32)",
                              "is_roundup": "BOOLEAN DEFAULT FALSE", "search_text": "TEXT",
                              "digest": "JSON", "digest_status": "VARCHAR(16)", "digest_attempts": "INTEGER DEFAULT 0",
-                             "digest_at": "TIMESTAMP"}}
+                             "digest_at": "TIMESTAMP", "digest_version": "INTEGER"}}
 
 
 def bar(values) -> str:

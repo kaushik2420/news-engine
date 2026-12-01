@@ -69,29 +69,48 @@ def paused() -> str | None:
     return None
 
 
-def complete(prompt: str, model: str, max_tokens: int = 1500, system: str | None = None) -> str:
+class LLMTruncated(RuntimeError):
+    """The reply hit max_tokens before it finished."""
+
+
+def _call(model: str, max_tokens: int, prompt: str, system: str | None, **extra):
     if not available():
         raise LLMUnavailable("ANTHROPIC_API_KEY is not set")
     why = paused()
     if why:
         raise LLMPaused(why)
     import anthropic
-    client = anthropic.Anthropic(api_key=S.settings.anthropic_api_key, max_retries=3, timeout=90)
-    kwargs = {"model": model, "max_tokens": max_tokens, "messages": [{"role": "user", "content": prompt}]}
+    client = anthropic.Anthropic(api_key=S.settings.anthropic_api_key, max_retries=3, timeout=120)
+    kwargs = {"model": model, "max_tokens": max_tokens, "messages": [{"role": "user", "content": prompt}], **extra}
     if system:
         kwargs["system"] = system
     try:
-        msg = client.messages.create(**kwargs)
+        return client.messages.create(**kwargs)
     except Exception as e:
         why = account_problem(e)
         if why:
             pause(why)
             raise LLMPaused(why) from e
         raise
+
+
+def complete(prompt: str, model: str, max_tokens: int = 1500, system: str | None = None) -> str:
+    msg = _call(model, max_tokens, prompt, system)
     return "".join(b.text for b in msg.content if b.type == "text")
 
 
 def complete_json(prompt: str, model: str, max_tokens: int = 1500, system: str | None = None):
-    text = complete(prompt, model, max_tokens, system)
+    """Structured reply. The model answers through a forced tool call, so the result is always a parsed object
+    (no hand-written JSON to break on a stray quote). A reply cut off by max_tokens raises LLMTruncated."""
+    msg = _call(model, max_tokens, prompt, system,
+                tools=[{"name": "respond", "description": "Return the answer as structured fields.",
+                        "input_schema": {"type": "object", "additionalProperties": True}}],
+                tool_choice={"type": "tool", "name": "respond"})
+    if getattr(msg, "stop_reason", None) == "max_tokens":
+        raise LLMTruncated(f"reply cut off at {max_tokens} tokens")
+    for b in msg.content:
+        if b.type == "tool_use":
+            return b.input
+    text = "".join(b.text for b in msg.content if b.type == "text")       # fallback: parse text
     m = re.search(r"\{.*\}|\[.*\]", text, re.S)
-    return json.loads(m.group(0) if m else text)
+    return json.loads(m.group(0) if m else text, strict=False)

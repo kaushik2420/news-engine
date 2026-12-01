@@ -29,6 +29,8 @@ def fake_llm(monkeypatch):
         calls.append(prompt)
         return {"card_title": "WhatsApp adds scheduled messages", "dek": "Users can now queue messages up to 14 days ahead.",
                 "body": body_of(320), "key_points": ["Scheduling up to 14 days", "Works in groups"],
+                "why_it_matters": "People who message across time zones can plan ahead.",
+                "what_you_can_do": ["Update WhatsApp to get the feature", "Try scheduling a group reminder"],
                 "enough_material": True}
     monkeypatch.setattr(llm, "available", lambda: True)
     monkeypatch.setattr(llm, "complete_json", complete_json)
@@ -89,14 +91,14 @@ def test_new_outlet_marks_digest_for_update(engine_env, fake_llm):
     assert service.get_story(sid)["digest"]["body"]
 
 
-def test_background_digests_respect_budget_and_need_llm_tags(engine_env, fake_llm, monkeypatch):
+def test_background_digests_respect_budget_and_wait_for_tags(engine_env, fake_llm, monkeypatch):
     full_cycle(engine_env["fetcher"])
     with db.get_engine().begin() as c:        # full_cycle already digested some (LLM mocked): start clean
-        c.execute(db.stories.update().values(tag_status="rules", digest=None, digest_status=None, digest_at=None,
+        c.execute(db.stories.update().values(tag_status="pending", digest=None, digest_status=None, digest_at=None,
                                              digest_attempts=0))
-    assert run(digest.digest_pending(engine_env["fetcher"]))["made"] == 0          # rule-tagged: not eligible
+    assert run(digest.digest_pending(engine_env["fetcher"]))["made"] == 0          # untagged: not eligible yet
     with db.get_engine().begin() as c:
-        c.execute(db.stories.update().values(tag_status="done"))
+        c.execute(db.stories.update().values(tag_status="rules"))                   # rule tags are enough
     from engine import settings
     monkeypatch.setattr(settings.settings, "digest_per_hour", 2)
     assert run(digest.digest_pending(engine_env["fetcher"], limit=5))["made"] == 2
@@ -253,3 +255,68 @@ def test_failed_stories_can_be_requeued_once(engine_env):
     with TestClient(create_app()) as cl:
         assert cl.post("/v1/admin/requeue-failed-tags", headers=R).status_code == 403
         assert cl.post("/v1/admin/requeue-failed-tags", headers=A).json() == {"requeued": 0}
+
+
+def test_digest_carries_the_so_what(engine_env, fake_llm):
+    full_cycle(engine_env["fetcher"])
+    sid = whatsapp_id()
+    run(digest.generate(engine_env["fetcher"], sid))
+    dg = service.get_digest(sid)["digest"]
+    assert dg["why_it_matters"].startswith("People") and len(dg["what_you_can_do"]) == 2 and dg["version"] == 2
+
+
+def test_old_digests_get_takeaways_once_queue_is_empty(engine_env, fake_llm, monkeypatch):
+    full_cycle(engine_env["fetcher"])
+    sid = whatsapp_id()
+    run(digest.generate(engine_env["fetcher"], sid))
+    with db.get_engine().begin() as c:                      # pretend it is a version-1 digest; nothing else queued
+        dg = digest.digest_json(c.execute(select(db.stories.c.digest).where(db.stories.c.id == sid)).scalar())
+        old = {k: v for k, v in dg.items() if k not in ("why_it_matters", "what_you_can_do")} | {"version": 1}
+        c.execute(db.stories.update().values(digest_status="skipped"))
+        c.execute(db.stories.update().where(db.stories.c.id == sid).values(digest=old, digest_status="done",
+                                                                           digest_version=None))
+    monkeypatch.setattr(llm, "complete_json", lambda *a, **k: {"why_it_matters": "Planning gets easier.",
+                                                              "what_you_can_do": ["Update the app"]})
+    out = run(digest.digest_pending(engine_env["fetcher"]))
+    assert out["upgraded"] == 1
+    new = service.get_digest(sid)["digest"]
+    assert new["why_it_matters"] == "Planning gets easier." and new["body"] == old["body"] and new["version"] == 2
+    assert run(digest.digest_pending(engine_env["fetcher"])).get("upgraded") == 0    # done once
+
+
+def test_digest_errors_end_as_failed_not_stuck_pending(engine_env, monkeypatch):
+    full_cycle(engine_env["fetcher"])
+    monkeypatch.setattr(llm, "available", lambda: True)
+
+    def broken(*a, **k):
+        raise ValueError("Unterminated string")
+    monkeypatch.setattr(llm, "complete_json", broken)
+    sid = whatsapp_id()
+    with db.get_engine().begin() as c:
+        c.execute(db.stories.update().values(digest_status="done"))          # only this story is eligible
+        c.execute(db.stories.update().where(db.stories.c.id == sid).values(digest_status=None, digest_attempts=0))
+    for _ in range(3):
+        run(digest.digest_pending(engine_env["fetcher"]))
+    r = service.get_digest(sid)
+    assert r["status"] == "unavailable" and "failed 3 times" in r["reason"]
+
+
+def test_structured_reply_comes_from_the_tool_call(monkeypatch):
+    class Block:
+        def __init__(self, **kw):
+            self.__dict__.update(kw)
+
+    class Msg:
+        stop_reason = "tool_use"
+        content = [Block(type="tool_use", input={"body": 'He said "hi"\nand left', "key_points": []})]
+    seen = {}
+
+    def fake_call(model, max_tokens, prompt, system, **extra):
+        seen.update(extra)
+        return Msg()
+    monkeypatch.setattr(llm, "_call", fake_call)
+    out = llm.complete_json("p", "m")
+    assert out["body"].startswith('He said "hi"') and seen["tool_choice"]["name"] == "respond"
+    Msg.stop_reason = "max_tokens"
+    with pytest.raises(llm.LLMTruncated):
+        llm.complete_json("p", "m")

@@ -141,6 +141,46 @@ sources:
 
 # One-off changes to sources already in the database, applied once each on worker start (tracked by id).
 # Use for operational fixes without the admin API. Keys: any source field (rss_url, sitemap_url, enabled, ...).
+  # ---- Added 2026-12-01: more business, markets, startups, tech, sports, entertainment and world coverage ----
+  # RSS feeds where known; autodiscover also finds each site's news sitemap. Sites whose robots.txt refuses
+  # us show up as failing sources (GET /v1/sources) and get retired through `changes:` below.
+  # India: business, markets, startups, general
+  - {id: livemint, name: Mint, homepage: "https://www.livemint.com/", rss_url: "https://www.livemint.com/rss/news", region: India, default_category: Business, interval_min: 15}
+  - {id: economictimes, name: The Economic Times, homepage: "https://economictimes.indiatimes.com/", rss_url: "https://economictimes.indiatimes.com/rssfeedsdefault.cms", region: India, default_category: Business, interval_min: 15}
+  - {id: moneycontrol, name: Moneycontrol, homepage: "https://www.moneycontrol.com/", rss_url: "https://www.moneycontrol.com/rss/latestnews.xml", region: India, default_category: Markets, interval_min: 15}
+  - {id: thehindu, name: The Hindu, homepage: "https://www.thehindu.com/", rss_url: "https://www.thehindu.com/news/national/feeder/default.rss", region: India, default_category: Politics, interval_min: 20}
+  - {id: thehindu-business, name: The Hindu BusinessLine, homepage: "https://www.thehindubusinessline.com/", region: India, default_category: Business, interval_min: 20}
+  - {id: indianexpress, name: The Indian Express, homepage: "https://indianexpress.com/", rss_url: "https://indianexpress.com/feed/", region: India, default_category: Politics, interval_min: 15}
+  - {id: hindustantimes, name: Hindustan Times, homepage: "https://www.hindustantimes.com/", region: India, default_category: World, interval_min: 15}
+  - {id: ndtv, name: NDTV, homepage: "https://www.ndtv.com/", rss_url: "https://feeds.feedburner.com/ndtvnews-top-stories", region: India, default_category: World, interval_min: 15}
+  - {id: entrackr, name: Entrackr, homepage: "https://entrackr.com/", rss_url: "https://entrackr.com/feed/", region: India, default_category: Startups, interval_min: 20}
+  - {id: medianama, name: MediaNama, homepage: "https://www.medianama.com/", rss_url: "https://www.medianama.com/feed/", region: India, default_category: Policy, interval_min: 30}
+  - {id: deccanherald, name: Deccan Herald, homepage: "https://www.deccanherald.com/", region: Karnataka, default_category: World, interval_min: 20}
+  # Global business, markets, fintech
+  - {id: cnbc, name: CNBC, homepage: "https://www.cnbc.com/", rss_url: "https://www.cnbc.com/id/100003114/device/rss/rss.html", region: US, default_category: Business, interval_min: 15}
+  - {id: guardian-business, name: The Guardian (Business), homepage: "https://www.theguardian.com/business", rss_url: "https://www.theguardian.com/business/rss", autodiscover: false, region: UK, default_category: Business, interval_min: 20}
+  - {id: finextra, name: Finextra, homepage: "https://www.finextra.com/", rss_url: "https://www.finextra.com/rss/headlines.aspx", region: Global, default_category: Fintech, interval_min: 30}
+  # Technology, AI, startups, cybersecurity, social media
+  - {id: theverge, name: The Verge, homepage: "https://www.theverge.com/", rss_url: "https://www.theverge.com/rss/index.xml", region: Global, default_category: Technology, interval_min: 20}
+  - {id: arstechnica, name: Ars Technica, homepage: "https://arstechnica.com/", rss_url: "https://feeds.arstechnica.com/arstechnica/index", region: Global, default_category: Technology, interval_min: 20}
+  - {id: engadget, name: Engadget, homepage: "https://www.engadget.com/", rss_url: "https://www.engadget.com/rss.xml", region: Global, default_category: Technology, interval_min: 20}
+  - {id: wired, name: WIRED, homepage: "https://www.wired.com/", rss_url: "https://www.wired.com/feed/rss", region: Global, default_category: Technology, interval_min: 30}
+  - {id: venturebeat, name: VentureBeat, homepage: "https://venturebeat.com/", rss_url: "https://venturebeat.com/feed/", region: Global, default_category: AI, interval_min: 20}
+  - {id: thenextweb, name: The Next Web, homepage: "https://thenextweb.com/", rss_url: "https://thenextweb.com/feed", region: Europe, default_category: Technology, interval_min: 30}
+  - {id: bleepingcomputer, name: BleepingComputer, homepage: "https://www.bleepingcomputer.com/", rss_url: "https://www.bleepingcomputer.com/feed/", region: Global, default_category: Cybersecurity, interval_min: 30}
+  - {id: socialmediatoday, name: Social Media Today, homepage: "https://www.socialmediatoday.com/", rss_url: "https://www.socialmediatoday.com/feeds/news/", region: Global, default_category: Social Media, interval_min: 30}
+  # World
+  - {id: bbc, name: BBC News, homepage: "https://www.bbc.com/news", rss_url: "https://feeds.bbci.co.uk/news/rss.xml", autodiscover: false, region: UK, default_category: World, interval_min: 15}
+  - {id: guardian-world, name: The Guardian (World), homepage: "https://www.theguardian.com/world", rss_url: "https://www.theguardian.com/world/rss", autodiscover: false, region: Global, default_category: World, interval_min: 15}
+  - {id: dw, name: DW, homepage: "https://www.dw.com/en/", rss_url: "https://rss.dw.com/rdf/rss-en-all", region: Europe, default_category: World, interval_min: 20}
+  - {id: france24, name: France 24, homepage: "https://www.france24.com/en/", rss_url: "https://www.france24.com/en/rss", region: Europe, default_category: World, interval_min: 20}
+  - {id: japantimes, name: The Japan Times, homepage: "https://www.japantimes.co.jp/", rss_url: "https://www.japantimes.co.jp/feed/", region: Asia-Pacific, default_category: World, interval_min: 30}
+  # Sports, entertainment, science
+  - {id: espncricinfo, name: ESPNcricinfo, homepage: "https://www.espncricinfo.com/", rss_url: "https://www.espncricinfo.com/rss/content/story/feeds/0.xml", region: Global, default_category: Sports, interval_min: 20}
+  - {id: espn, name: ESPN, homepage: "https://www.espn.com/", rss_url: "https://www.espn.com/espn/rss/news", region: US, default_category: Sports, interval_min: 20}
+  - {id: variety, name: Variety, homepage: "https://variety.com/", rss_url: "https://variety.com/feed/", region: US, default_category: Entertainment, interval_min: 30}
+  - {id: nasa, name: NASA, homepage: "https://www.nasa.gov/", rss_url: "https://www.nasa.gov/news-release/feed/", region: Global, default_category: Science, interval_min: 60}
+
 changes:
   - id: 2026-11-27-retire-sportskeeda
     source: sportskeeda
@@ -151,3 +191,9 @@ changes:
   - id: 2026-11-27-npr-no-discovery
     source: npr
     set: {autodiscover: false}
+  - id: 2026-12-01-retire-npr
+    source: npr
+    set: {enabled: false}           # robots.txt refuses our crawler; retired after 11 failed checks
+  - id: 2026-12-01-retire-business-standard
+    source: business-standard
+    set: {enabled: false}           # robots.txt refuses our crawler

@@ -139,15 +139,22 @@ words from the full text of every outlet covering it, with each claim attributed
   `not_ready` | `unavailable` (no usable text, or it kept quoting the source)
 - `story.card_title` and `story.dek`: a punchy title and one-line standfirst for the card (once ready)
 - `GET /v1/stories/{id}/digest` returns `{status, reason, llm_enabled, llm_paused, card_title, digest:
-  {card_title, dek, body, key_points, word_count, sources, kind, material, model, generated_at}, links,
-  thumbnail}`. If it is not ready yet and the engine has an LLM key, it is written on the spot (10-30 s).
+  {card_title, dek, body, key_points, why_it_matters, what_you_can_do, word_count, sources, kind, material,
+  model, generated_at, version}, links, thumbnail}`. If it is not ready yet and the engine has an LLM key, it is written on the spot (10-30 s).
   `?generate=false` only reads.
 - When `digest` is null, `reason` says why in plain words: not written yet, no AI key on the engine, AI
   paused (e.g. the Anthropic account is out of credits; the engine retries by itself every 10 minutes), or
   no usable text for this story. It is never an error response: show the card with its source links instead.
 - Lists and feeds: add `include_digest=true` to get `digest` on every item (heavier responses).
-- The worker writes digests in the background for the best fresh stories first (most outlets, then
-  postability), up to `DIGEST_PER_HOUR` (default 60). Needs `ANTHROPIC_API_KEY` on the worker.
+- **Digests are pre-written and stored.** The worker writes one for every story updated in the last 48h
+  (best stories first: most outlets, then postability), 4 at a time, up to `DIGEST_PER_HOUR` (default 240).
+  So the app should READ them, not wait for them: use `include_digest=true` on lists/feeds, or
+  `GET /v1/stories/{id}/digest?generate=false` (MCP: `get_story_digest(generate=false)`). Leave generate on
+  only as a fallback for an older story. Needs `ANTHROPIC_API_KEY` on the worker.
+- **The "so what" for the reader** (digest version 2): `digest.why_it_matters` (2-3 sentences on who is
+  affected and how) and `digest.what_you_can_do` (2-4 short practical steps). Show them under the body,
+  e.g. "What this means for you" and "What you can do". Digests written before this get the two fields
+  added automatically once the queue of new stories is clear.
 
 **Reading view rule:** show the digest `body`, then "Reported by" with each `sources[].name` linked to
 its `url`. Keep the link to the originals visible.

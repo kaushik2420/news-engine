@@ -81,19 +81,37 @@ def apply_config_changes() -> list[str]:
     return applied
 
 
-ONE_OFF_REQUEUES = ["2026-11-27-requeue-after-credits"]   # stories that failed while the AI account had no credits
+def _requeue_stuck_digests() -> int:
+    """Digests that errored 3 times (mostly broken AI replies, fixed by structured output) get fresh tries."""
+    st = db.stories.c
+    with db.get_engine().begin() as c:
+        return c.execute(db.stories.update().where(or_(
+            st.digest_status.in_(["pending", "working"]),
+            (st.digest_status == "failed") & (st.digest_attempts >= 1))).values(digest_status=None, digest_attempts=0)).rowcount
+
+
+def _requeue_failed_tags() -> int:
+    from . import service
+    return service.requeue_failed_tags()["requeued"]
+
+
+ONE_OFF_REQUEUES = {                                        # each runs once, on the first worker start that has it
+    "2026-11-27-requeue-after-credits": _requeue_failed_tags,  # stories that failed while the AI had no credits
+    "2026-12-01-requeue-tags": _requeue_failed_tags,           # tagging replies that broke before structured output
+    "2026-12-01-requeue-digests": _requeue_stuck_digests,
+}
 
 
 def apply_one_off_requeues() -> int:
-    from . import service
     done, _ = db.get_state("one_off_requeues", [])
     done, total = list(done or []), 0
-    for rid in ONE_OFF_REQUEUES:
+    for rid, fn in ONE_OFF_REQUEUES.items():
         if rid not in done:
-            total += service.requeue_failed_tags()["requeued"]
+            n = fn()
+            total += n
             done.append(rid)
             db.set_state("one_off_requeues", done)
-            log.info("one-off %s: requeued %d stories for AI tagging", rid, total)
+            log.info("one-off %s: requeued %d stories", rid, n)
     return total
 
 
