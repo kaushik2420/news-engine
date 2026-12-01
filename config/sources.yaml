@@ -197,3 +197,21 @@ changes:
   - id: 2026-12-01-retire-business-standard
     source: business-standard
     set: {enabled: false}           # robots.txt refuses our crawler
+  - id: 2026-12-01-retire-moneycontrol
+    source: moneycontrol
+    set: {enabled: false}           # robots.txt refuses our crawler
+  - id: 2026-12-01-retire-espncricinfo
+    source: espncricinfo
+    set: {enabled: false}           # robots.txt refuses our crawler
+  - id: 2026-12-01-retire-japantimes
+    source: japantimes
+    set: {enabled: false}           # robots.txt refuses our crawler
+  - id: 2026-12-01-retire-medianama
+    source: medianama
+    set: {enabled: false}           # robots.txt refuses our crawler
+  - id: 2026-12-01-retire-thenextweb
+    source: thenextweb
+    set: {enabled: false}           # robots.txt refuses our crawler
+  - id: 2026-12-01-retire-finextra
+    source: finextra
+    set: {enabled: false}           # HTTP 403: refuses our crawler

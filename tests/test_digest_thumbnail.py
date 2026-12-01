@@ -44,6 +44,8 @@ def whatsapp_id():
 def test_digest_is_generated_from_all_outlets_and_stored(engine_env, fake_llm):
     full_cycle(engine_env["fetcher"])
     sid = whatsapp_id()
+    with db.get_engine().begin() as c:                 # the worker already wrote it in full_cycle: start clean
+        c.execute(db.stories.update().where(db.stories.c.id == sid).values(digest=None, digest_status=None))
     out = run(digest.generate(engine_env["fetcher"], sid))
     assert out["status"] == "done" and 300 <= out["word_count"] <= 340
     prompt = fake_llm[-1]
@@ -71,7 +73,36 @@ def test_copy_guard_rejects_drafts_that_reuse_source_sentences(engine_env, monke
     assert service.get_story(sid)["digest_status"] == "unavailable"
 
 
-def test_new_outlet_marks_digest_for_update(engine_env, fake_llm):
+def test_digest_is_written_once(engine_env, fake_llm):
+    full_cycle(engine_env["fetcher"])
+    sid = whatsapp_id()
+    calls = len(fake_llm)
+    for _ in range(3):                                  # reading again (worker, API, MCP) never calls the AI
+        assert run(digest.generate(engine_env["fetcher"], sid))["status"] == "already_done"
+        run(digest.generate_on_demand(engine_env["fetcher"], sid))
+        service.get_digest(sid)
+    assert len(fake_llm) == calls
+    assert run(digest.generate(engine_env["fetcher"], sid, force=True))["status"] == "done"   # admin rewrite only
+    assert len(fake_llm) == calls + 1
+    from api.app import create_app
+    with TestClient(create_app()) as c:
+        assert c.get(f"/v1/stories/{sid}/digest", headers=R).json()["status"] == "ready"
+    assert len(fake_llm) == calls + 1
+
+
+def test_new_outlet_keeps_the_digest(engine_env, fake_llm):
+    _new_outlet_joins(engine_env)
+    assert service.get_story(whatsapp_id())["digest_status"] == "ready"      # kept: one AI call per story
+
+
+def test_new_outlet_can_refresh_the_digest_when_enabled(engine_env, fake_llm, monkeypatch):
+    from engine import settings
+    monkeypatch.setattr(settings.settings, "digest_refresh_on_new_outlet", True)
+    _new_outlet_joins(engine_env)
+    assert service.get_story(whatsapp_id())["digest_status"] == "updating"   # old digest still served meanwhile
+
+
+def _new_outlet_joins(engine_env):
     full_cycle(engine_env["fetcher"])
     sid = whatsapp_id()
     run(digest.generate(engine_env["fetcher"], sid))
@@ -87,7 +118,6 @@ def test_new_outlet_marks_digest_for_update(engine_env, fake_llm):
                                                "summary": "WhatsApp users can schedule messages 14 days in advance.",
                                                "published_at": db.utcnow()})
     assert sid2 == sid and not created
-    assert service.get_story(sid)["digest_status"] == "updating"      # old digest still served meanwhile
     assert service.get_story(sid)["digest"]["body"]
 
 
@@ -320,3 +350,38 @@ def test_structured_reply_comes_from_the_tool_call(monkeypatch):
     Msg.stop_reason = "max_tokens"
     with pytest.raises(llm.LLMTruncated):
         llm.complete_json("p", "m")
+
+
+def test_has_digest_and_sync_give_the_app_only_written_stories(engine_env, fake_llm, monkeypatch):
+    from datetime import timedelta
+    from engine import worker
+    full_cycle(engine_env["fetcher"])
+    base, tick = db.utcnow(), iter(range(10 ** 6))
+    monkeypatch.setattr(db, "utcnow", lambda: base + timedelta(seconds=11 * next(tick)))   # a moving clock
+    with db.get_engine().begin() as c:                 # start with nothing written
+        c.execute(db.stories.update().values(digest=None, digest_status=None, ready_at=None))
+    total = service.list_stories(since_hours=72)["total"]
+    assert service.list_stories(since_hours=72, has_digest=True)["total"] == 0
+    assert service.sync()["count"] == 0
+    sid = whatsapp_id()
+    run(digest.generate(engine_env["fetcher"], sid))
+    ready = service.list_stories(since_hours=72, has_digest=True, include_digest=True)
+    assert ready["total"] == 1 and ready["items"][0]["digest"]["body"] and total > 1
+    first = service.sync(limit=1)
+    assert first["count"] == 1 and first["items"][0]["id"] == sid and first["items"][0]["digest"]["why_it_matters"]
+    again = service.sync(cursor=first["next_cursor"])
+    assert again["count"] == 0 and again["next_cursor"] == first["next_cursor"]    # nothing new
+    others = [s["id"] for s in service.list_stories(since_hours=72, limit=3)["items"] if s["id"] != sid][:2]
+    for o in others:
+        run(digest.generate(engine_env["fetcher"], o))
+    page = service.sync(cursor=first["next_cursor"], limit=1)
+    assert page["count"] == 1 and page["has_more"]
+    rest = service.sync(cursor=page["next_cursor"])
+    assert {page["items"][0]["id"], *[s["id"] for s in rest["items"]]} == set(others) and not rest["has_more"]
+    from api.app import create_app
+    with TestClient(create_app()) as c:
+        r = c.get("/v1/sync", headers=R).json()
+        assert r["count"] == 3 and "body" not in json.dumps([a for s in r["items"] for a in s.get("articles", [])])
+        assert c.get("/v1/sync?cursor=nope", headers=R).status_code == 400
+        assert c.get("/v1/stories?has_digest=true", headers=R).json()["total"] == 3
+    assert worker.release_unfinished_digests() == 0

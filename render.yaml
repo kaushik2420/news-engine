@@ -29,7 +29,7 @@ envVarGroups:
       - key: PUBLIC_BASE_URL       # switch to https://engine.backyardsaas.com once its DNS is live
         value: https://news-engine-api-76d5.onrender.com
       - key: DIGEST_PER_HOUR
-        value: "240"
+        value: "600"
 
 services:
   - type: web

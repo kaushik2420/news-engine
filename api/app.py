@@ -85,6 +85,7 @@ class FeedIn(BaseModel):
     limit: int = Field(30, ge=1, le=200)
     exclude_seen: bool = True
     include_digest: bool = False
+    has_digest: bool = False
 
 
 class EventIn(BaseModel):
@@ -189,12 +190,22 @@ def list_stories(category: list[str] = Query([]), news_type: list[str] = Query([
                  source_id: str | None = None, q: str | None = None, since_hours: int = Query(72, ge=1, le=720),
                  min_sources: int = 1, min_postability: int = 0, sort: Literal["latest", "trending", "postability"] = "latest",
                  include_untagged: bool = True, include_roundups: bool = False, include_digest: bool = False,
-                 limit: int = Query(30, ge=1, le=200), offset: int = Query(0, ge=0)):
+                 has_digest: bool = False, limit: int = Query(30, ge=1, le=200), offset: int = Query(0, ge=0)):
+    """has_digest=true: only stories whose digest is already written and stored (ready to read, no waiting)."""
     return service.list_stories(category=category, news_type=news_type, audience=audience, region=region, tone=tone,
                                 shelf_life=shelf_life, source_id=source_id, q=q, since_hours=since_hours,
                                 min_sources=min_sources, min_postability=min_postability, sort=sort,
                                 include_untagged=include_untagged, include_roundups=include_roundups,
-                                include_digest=include_digest, limit=limit, offset=offset)
+                                include_digest=include_digest, has_digest=has_digest, limit=limit, offset=offset)
+
+
+@router.get("/v1/sync", tags=["stories"])
+def sync(cursor: str | None = None, since_hours: int = Query(72, ge=1, le=720), limit: int = Query(200, ge=1, le=500),
+         include_roundups: bool = False):
+    """Incremental export for the app's own database: every story whose digest was stored or changed since `cursor`,
+    with the full digest, oldest change first. Save `next_cursor`, call again (until has_more is false) every few
+    minutes or on a story.ready webhook, and upsert by id. Reads stored digests only: no AI call, ever."""
+    return service.sync(cursor=cursor, since_hours=since_hours, limit=limit, include_roundups=include_roundups)
 
 
 @router.get("/v1/stories/trending", tags=["stories"])
@@ -217,7 +228,7 @@ def get_story(story_id: str):
 async def get_digest(story_id: str, generate: bool = True):
     """The engine-written 250-500 word account. Generated now if missing (takes ~10-30s) when generate=true."""
     current = service.get_digest(story_id)
-    if generate and current["status"] in ("not_ready", "updating"):
+    if generate and current["status"] == "not_ready":          # written once; never rewritten on read
         await digest.generate_on_demand(runtime.get_fetcher(), story_id)
         current = service.get_digest(story_id)
     return current
@@ -229,7 +240,7 @@ async def regenerate_digest(story_id: str):
     service.get_story(story_id)
     with db.get_engine().begin() as c:
         c.execute(db.stories.update().where(db.stories.c.id == story_id).values(digest_attempts=0))
-    await digest.generate(runtime.get_fetcher(), story_id)
+    await digest.generate(runtime.get_fetcher(), story_id, force=True)
     return service.get_digest(story_id)
 
 
@@ -277,15 +288,15 @@ def retag(story_id: str):
 def feed(body: FeedIn):
     return service.feed(profile_id=body.profile_id, profile=body.profile.model_dump() if body.profile else None,
                         filters=body.filters, since_hours=body.since_hours, limit=body.limit, exclude_seen=body.exclude_seen,
-                        include_digest=body.include_digest)
+                        include_digest=body.include_digest, has_digest=body.has_digest)
 
 
 @router.get("/v1/profiles/{profile_id}/feed", tags=["feed"])
 def profile_feed(profile_id: str, category: list[str] = Query([]), region: list[str] = Query([]),
                  since_hours: int = Query(72, ge=1, le=720), limit: int = Query(30, ge=1, le=200),
-                 include_digest: bool = False):
+                 include_digest: bool = False, has_digest: bool = False):
     return service.feed(profile_id=profile_id, filters={"category": category, "region": region},
-                        since_hours=since_hours, limit=limit, include_digest=include_digest)
+                        since_hours=since_hours, limit=limit, include_digest=include_digest, has_digest=has_digest)
 
 
 @router.put("/v1/profiles/{profile_id}", tags=["feed"])

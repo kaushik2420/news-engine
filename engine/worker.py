@@ -95,10 +95,25 @@ def _requeue_failed_tags() -> int:
     return service.requeue_failed_tags()["requeued"]
 
 
+def _keep_stale_digests() -> int:
+    """Digests are written once now: ones waiting to be rewritten because an outlet joined are kept as they are."""
+    st = db.stories.c
+    with db.get_engine().begin() as c:
+        return c.execute(db.stories.update().where(st.digest_status == "stale").values(digest_status="done")).rowcount
+
+
+def release_unfinished_digests() -> int:
+    """Digests a stopped process was writing go back to the queue (runs on every start)."""
+    st = db.stories.c
+    with db.get_engine().begin() as c:
+        return c.execute(db.stories.update().where(st.digest_status == "working").values(digest_status="pending")).rowcount
+
+
 ONE_OFF_REQUEUES = {                                        # each runs once, on the first worker start that has it
     "2026-11-27-requeue-after-credits": _requeue_failed_tags,  # stories that failed while the AI had no credits
     "2026-12-01-requeue-tags": _requeue_failed_tags,           # tagging replies that broke before structured output
     "2026-12-01-requeue-digests": _requeue_stuck_digests,
+    "2026-12-01-keep-stale-digests": _keep_stale_digests,
 }
 
 
@@ -308,8 +323,8 @@ class Worker:
             except NotImplementedError:
                 pass
         log.info("worker started; seeded %d sources, applied config changes %s, closed %d interrupted runs, "
-                 "requeued %d stories", seed_sources(), apply_config_changes(), close_orphaned_runs(),
-                 apply_one_off_requeues())
+                 "requeued %d stories, released %d unfinished digests", seed_sources(), apply_config_changes(),
+                 close_orphaned_runs(), apply_one_off_requeues(), release_unfinished_digests())
         tick = S.settings.tick_seconds
         loops = [
             self._guard("heartbeat", self._heartbeat, idle=15),

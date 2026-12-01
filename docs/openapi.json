@@ -107,6 +107,7 @@
      "stories"
     ],
     "summary": "List Stories",
+    "description": "has_digest=true: only stories whose digest is already written and stored (ready to read, no waiting).",
     "operationId": "list_stories_v1_stories_get",
     "parameters": [
      {
@@ -297,6 +298,16 @@
       }
      },
      {
+      "name": "has_digest",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "boolean",
+       "default": false,
+       "title": "Has Digest"
+      }
+     },
+     {
       "name": "limit",
       "in": "query",
       "required": false,
@@ -317,6 +328,88 @@
        "minimum": 0,
        "default": 0,
        "title": "Offset"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {}
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/sync": {
+   "get": {
+    "tags": [
+     "stories"
+    ],
+    "summary": "Sync",
+    "description": "Incremental export for the app's own database: every story whose digest was stored or changed since `cursor`,\nwith the full digest, oldest change first. Save `next_cursor`, call again (until has_more is false) every few\nminutes or on a story.ready webhook, and upsert by id. Reads stored digests only: no AI call, ever.",
+    "operationId": "sync_v1_sync_get",
+    "parameters": [
+     {
+      "name": "cursor",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "type": "string"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "title": "Cursor"
+      }
+     },
+     {
+      "name": "since_hours",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "maximum": 720,
+       "minimum": 1,
+       "default": 72,
+       "title": "Since Hours"
+      }
+     },
+     {
+      "name": "limit",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "maximum": 500,
+       "minimum": 1,
+       "default": 200,
+       "title": "Limit"
+      }
+     },
+     {
+      "name": "include_roundups",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "boolean",
+       "default": false,
+       "title": "Include Roundups"
       }
      }
     ],
@@ -964,6 +1057,16 @@
        "type": "boolean",
        "default": false,
        "title": "Include Digest"
+      }
+     },
+     {
+      "name": "has_digest",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "boolean",
+       "default": false,
+       "title": "Has Digest"
       }
      }
     ],
@@ -2163,6 +2266,11 @@
      "include_digest": {
       "type": "boolean",
       "title": "Include Digest",
+      "default": false
+     },
+     "has_digest": {
+      "type": "boolean",
+      "title": "Has Digest",
       "default": false
      }
     },

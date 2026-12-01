@@ -34,8 +34,10 @@ class Settings:
     digest_model: str = field(default_factory=lambda: os.getenv("DIGEST_MODEL", "claude-haiku-5-5"))
     digest_min_words: int = field(default_factory=lambda: _int("DIGEST_MIN_WORDS", 250))
     digest_max_words: int = field(default_factory=lambda: _int("DIGEST_MAX_WORDS", 500))
-    digest_per_hour: int = field(default_factory=lambda: _int("DIGEST_PER_HOUR", 240))
-    digest_concurrency: int = field(default_factory=lambda: _int("DIGEST_CONCURRENCY", 4))
+    digest_per_hour: int = field(default_factory=lambda: _int("DIGEST_PER_HOUR", 600))
+    digest_concurrency: int = field(default_factory=lambda: _int("DIGEST_CONCURRENCY", 8))
+    # Each story's digest is written ONCE. Set to 1 to rewrite it when another outlet joins the story (costs more).
+    digest_refresh_on_new_outlet: bool = field(default_factory=lambda: os.getenv("DIGEST_REFRESH_ON_NEW_OUTLET", "0") == "1")
     digest_window_hours: int = field(default_factory=lambda: _int("DIGEST_WINDOW_HOURS", 48))
     public_base_url: str = field(default_factory=lambda: os.getenv("PUBLIC_BASE_URL", "").rstrip("/"))
 
@@ -48,7 +50,8 @@ class Settings:
     max_article_age_hours: int = field(default_factory=lambda: _int("MAX_ARTICLE_AGE_HOURS", 72))
     max_response_bytes: int = field(default_factory=lambda: _int("MAX_RESPONSE_BYTES", 8_000_000))
     enrich_batch: int = field(default_factory=lambda: _int("ENRICH_BATCH", 40))
-    tag_batch: int = field(default_factory=lambda: _int("TAG_BATCH", 10))
+    tag_batch: int = field(default_factory=lambda: _int("TAG_BATCH", 24))
+    tag_concurrency: int = field(default_factory=lambda: _int("TAG_CONCURRENCY", 6))
 
     # clustering
     cluster_window_hours: int = field(default_factory=lambda: _int("CLUSTER_WINDOW_HOURS", 72))

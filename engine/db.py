@@ -89,6 +89,7 @@ stories = Table(
     Column("digest_attempts", Integer, default=0),
     Column("digest_at", DateTime),
     Column("digest_version", Integer),               # digest.VERSION it was written with (None = 1)
+    Column("ready_at", DateTime),                    # when the readable digest was stored/changed (sync cursor)
     Column("created_at", DateTime, default=utcnow),
 )
 
@@ -180,7 +181,8 @@ LATER_COLUMNS = {"stories": {"cat_text": "TEXT", "region_text": "TEXT", "audienc
                              "news_type": "VARCHAR(64)", "tone": "VARCHAR(32)", "shelf_life": "VARCHAR(32)",
                              "is_roundup": "BOOLEAN DEFAULT FALSE", "search_text": "TEXT",
                              "digest": "JSON", "digest_status": "VARCHAR(16)", "digest_attempts": "INTEGER DEFAULT 0",
-                             "digest_at": "TIMESTAMP", "digest_version": "INTEGER"}}
+                             "digest_at": "TIMESTAMP", "digest_version": "INTEGER",
+                             "ready_at": "TIMESTAMP"}}
 
 
 def bar(values) -> str:
@@ -215,12 +217,16 @@ def migrate(engine: Engine) -> int:
             except DBAPIError:      # another process added it first
                 pass
     for ix in ("ix_stories_source_count ON stories (source_count, updated_at)",
-               "ix_stories_postability ON stories (postability, updated_at)"):
+               "ix_stories_postability ON stories (postability, updated_at)",
+               "ix_stories_ready_at ON stories (ready_at, id)"):
         try:
             with engine.begin() as c:
                 c.execute(text(f"CREATE INDEX IF NOT EXISTS {ix}"))
         except DBAPIError:
             pass
+    with engine.begin() as c:                       # stories digested before ready_at existed
+        c.execute(stories.update().where(stories.c.ready_at.is_(None), stories.c.digest_status.in_(["done", "stale"]))
+                  .values(ready_at=stories.c.digest_at))
     with engine.begin() as c:
         rows = c.execute(select(stories.c.id, stories.c.tags, stories.c.headline, stories.c.summary)
                          .where(stories.c.search_text.is_(None))).all()

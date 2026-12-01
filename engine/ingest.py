@@ -12,7 +12,7 @@ import logging
 from datetime import timedelta
 from urllib.parse import urljoin
 
-from sqlalchemy import and_, delete, func, or_, select
+from sqlalchemy import and_, case, delete, func, or_, select
 
 from . import db, llm, tagger, webhooks
 from . import settings as S
@@ -339,41 +339,49 @@ async def tag_pending(limit: int | None = None) -> dict:
         rows = c.execute(select(db.stories.c.id, db.stories.c.headline, db.stories.c.summary, db.stories.c.source_count,
                                 db.stories.c.tag_attempts, db.stories.c.tags, db.stories.c.tag_status)
                          .where(db.stories.c.tag_status.in_(statuses), db.stories.c.tag_attempts < 3)
-                         .order_by(db.stories.c.updated_at.desc()).limit(limit)).all()
+                         .order_by(case((db.stories.c.tag_status == "pending", 0), else_=1),   # new stories first
+                                   db.stories.c.updated_at.desc()).limit(limit)).all()
     out = {"tagged": 0, "rules": 0, "failed": 0, "mode": "llm" if use_llm else "rules"}
-    for r in rows:
-        if not use_llm and r.tag_status == "rules":
-            continue                                   # paused mid-batch: leave rule-tagged stories for later
-        with db.get_engine().connect() as c:
-            ctx = _story_context(c, r.id)
-        status, tags, counted = "done", None, True
-        if use_llm:
-            try:
-                tags = await asyncio.to_thread(tagger.llm_tag, r.headline, r.summary or "", ctx["sources"], ctx["text"], ctx["fallback"])
-            except llm.LLMPaused as e:
-                log.warning("AI tagging paused: %s", e)
-                use_llm, counted, out["mode"] = False, False, "paused"
-                if r.tag_status == "rules":
-                    continue
-            except Exception as e:
-                log.warning("LLM tagging failed for %s: %s", r.id, e)
-                status = "pending" if r.tag_attempts < 2 else "failed"
-        if tags is None and status != "pending":
-            tags = tagger.rules_tag(r.headline, r.summary or "", ctx["regions"], r.source_count, ctx["fallback"])
-            status = "rules" if not use_llm else "failed"
-        with db.get_engine().begin() as c:
-            values = {"tag_attempts": r.tag_attempts + (1 if counted else 0), "tag_status": status}
-            if tags:
-                if (r.tags or {}).get("is_roundup"):
-                    tags = {**tags, "is_roundup": True}      # structural flags survive re-tagging
-                values.update(tags=tags, postability=tags["postability"], **db.tag_columns(tags, r.headline, r.summary))
-            c.execute(db.stories.update().where(db.stories.c.id == r.id).values(**values))
-            if tags:
-                webhooks.enqueue(c, "story.tagged", {"story_id": r.id, "headline": r.headline,
-                                                     "category": tags["category"], "postability": tags["postability"]})
-        key = {"done": "tagged", "rules": "rules", "failed": "failed"}.get(status)
-        if key:
-            out[key] += 1
+    state = {"use_llm": use_llm}
+    sem = asyncio.Semaphore(S.settings.tag_concurrency if use_llm else 1)
+
+    async def one(r):
+        async with sem:
+            if not state["use_llm"] and r.tag_status == "rules":
+                return                                     # paused mid-batch: leave rule-tagged stories for later
+            with db.get_engine().connect() as c:
+                ctx = _story_context(c, r.id)
+            status, tags, counted = "done", None, True
+            if state["use_llm"]:
+                try:
+                    tags = await asyncio.to_thread(tagger.llm_tag, r.headline, r.summary or "", ctx["sources"],
+                                                   ctx["text"], ctx["fallback"])
+                except llm.LLMPaused as e:
+                    log.warning("AI tagging paused: %s", e)
+                    state["use_llm"], counted, out["mode"] = False, False, "paused"
+                    if r.tag_status == "rules":
+                        return
+                except Exception as e:
+                    log.warning("LLM tagging failed for %s: %s", r.id, e)
+                    status = "pending" if r.tag_attempts < 2 else "failed"
+            if tags is None and status != "pending":
+                tags = tagger.rules_tag(r.headline, r.summary or "", ctx["regions"], r.source_count, ctx["fallback"])
+                status = "rules" if not state["use_llm"] else "failed"
+            with db.get_engine().begin() as c:
+                values = {"tag_attempts": r.tag_attempts + (1 if counted else 0), "tag_status": status}
+                if tags:
+                    if (r.tags or {}).get("is_roundup"):
+                        tags = {**tags, "is_roundup": True}      # structural flags survive re-tagging
+                    values.update(tags=tags, postability=tags["postability"], **db.tag_columns(tags, r.headline, r.summary))
+                c.execute(db.stories.update().where(db.stories.c.id == r.id).values(**values))
+                if tags:
+                    webhooks.enqueue(c, "story.tagged", {"story_id": r.id, "headline": r.headline,
+                                                         "category": tags["category"], "postability": tags["postability"]})
+            key = {"done": "tagged", "rules": "rules", "failed": "failed"}.get(status)
+            if key:
+                out[key] += 1
+
+    await asyncio.gather(*(one(r) for r in rows))
     return out
 
 

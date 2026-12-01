@@ -10,7 +10,7 @@ import re
 import secrets
 from datetime import timedelta
 
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import and_, delete, func, or_, select
 
 from . import db, generate, llm, rank, tagger, webhooks
 from . import settings as S
@@ -116,7 +116,7 @@ EXACT_FILTERS = ("news_type", "tone", "shelf_life")
 
 def _where(*, since_hours: int | None, filters: dict | None = None, q: str | None = None, source_id: str | None = None,
            min_sources: int = 1, min_postability: int = 0, include_untagged: bool = True,
-           include_roundups: bool = False, exclude: set[str] | None = None) -> list:
+           include_roundups: bool = False, exclude: set[str] | None = None, has_digest: bool = False) -> list:
     """SQL conditions for a story query. List labels match whole values: cat_text LIKE '%|AI|%'."""
     st = db.stories.c
     cond = []
@@ -144,6 +144,8 @@ def _where(*, since_hours: int | None, filters: dict | None = None, q: str | Non
         cond.append(or_(st.is_roundup.is_(None), st.is_roundup.is_(False)))
     if exclude:
         cond.append(st.id.notin_(list(exclude)))
+    if has_digest:                                   # only stories whose digest is written and stored
+        cond.append(st.digest_status.in_(["done", "stale"]))
     return cond
 
 
@@ -204,8 +206,8 @@ def taxonomy() -> dict:
 def list_stories(*, category=None, news_type=None, audience=None, region=None, tone=None, shelf_life=None,
                  source_id: str | None = None, q: str | None = None, since_hours: int = 72, min_sources: int = 1,
                  min_postability: int = 0, sort: str = "latest", include_untagged: bool = True,
-                 include_roundups: bool = False, include_digest: bool = False, limit: int = 30,
-                 offset: int = 0) -> dict:
+                 include_roundups: bool = False, include_digest: bool = False, has_digest: bool = False,
+                 limit: int = 30, offset: int = 0) -> dict:
     st = db.stories.c
     orders = {"latest": [st.updated_at.desc()], "trending": [st.source_count.desc(), st.updated_at.desc()],
               "postability": [st.postability.desc(), st.updated_at.desc()]}
@@ -214,11 +216,63 @@ def list_stories(*, category=None, news_type=None, audience=None, region=None, t
     filters = {"category": category, "news_type": news_type, "audience": audience, "region": region,
                "tone": tone, "shelf_life": shelf_life}
     cond = _where(since_hours=since_hours, filters=filters, q=q, source_id=source_id, min_sources=min_sources,
-                  min_postability=min_postability, include_untagged=include_untagged, include_roundups=include_roundups)
+                  min_postability=min_postability, include_untagged=include_untagged, include_roundups=include_roundups,
+                  has_digest=has_digest)
     with db.get_engine().connect() as c:
         total = c.execute(select(func.count()).select_from(db.stories).where(*cond)).scalar()
     items = _fetch(cond, orders[sort] + [st.id], limit, offset, include_digest=include_digest)
     return {"total": total, "offset": offset, "limit": limit, "items": _strip(items)}
+
+
+SYNC_MAX = 500
+SYNC_LAG_SEC = 10     # skip changes newer than this, so a digest still being committed can't be jumped over
+
+
+def _cursor(ts, sid: str) -> str:
+    import base64
+    return base64.urlsafe_b64encode(f"{ts.isoformat()}|{sid}".encode()).decode().rstrip("=")
+
+
+def _uncursor(cursor: str):
+    import base64
+    from datetime import datetime
+    try:
+        raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)).decode()
+        ts, sid = raw.split("|", 1)
+        return datetime.fromisoformat(ts), sid
+    except Exception as e:
+        raise Invalid("cursor is not valid; start again without one") from e
+
+
+def sync(cursor: str | None = None, since_hours: int = 72, limit: int = 200, include_roundups: bool = False) -> dict:
+    """Incremental export for the app's own database: every story whose readable digest was stored or changed
+    after `cursor`, oldest change first, with the full digest. Keep `next_cursor` and pass it next time; an item
+    you already have comes back only if its digest changed, so upsert by `id`. No cursor = start `since_hours` ago.
+    Reads stored digests only (no AI call)."""
+    limit = max(1, min(limit, SYNC_MAX))
+    st = db.stories.c
+    cond = [st.digest_status.in_(["done", "stale"]), st.ready_at.isnot(None),
+            st.ready_at <= db.utcnow() - timedelta(seconds=SYNC_LAG_SEC)]
+    if not include_roundups:
+        cond.append(or_(st.is_roundup.is_(None), st.is_roundup.is_(False)))
+    if cursor:
+        ts, sid = _uncursor(cursor)
+        cond.append(or_(st.ready_at > ts, and_(st.ready_at == ts, st.id > sid)))
+    else:
+        cond.append(st.ready_at >= db.utcnow() - timedelta(hours=since_hours))
+    with db.get_engine().connect() as c:
+        rows = c.execute(select(st.id, st.ready_at).where(*cond).order_by(st.ready_at, st.id).limit(limit + 1)).all()
+    more = len(rows) > limit
+    rows = rows[:limit]
+    by_id = {s["id"]: s for s in _fetch([st.id.in_([r.id for r in rows])], [st.id], len(rows) or 1, full=True)} if rows else {}
+    items = []
+    for r in rows:
+        s = by_id.get(r.id)
+        if s:
+            s["ready_at"] = db.iso(r.ready_at)
+            items.append(s)
+    next_cursor = _cursor(rows[-1].ready_at, rows[-1].id) if rows else cursor
+    return {"count": len(items), "has_more": more, "next_cursor": next_cursor, "items": _strip(items)}
 
 
 def get_story(story_id: str) -> dict:
@@ -333,7 +387,7 @@ def record_event(profile_id: str, story_id: str, type: str, platform: str | None
 
 def feed(*, profile_id: str | None = None, profile: dict | None = None, filters: dict | None = None,
          since_hours: int = 72, limit: int = 30, exclude_seen: bool = True, include_untagged: bool = False,
-         include_digest: bool = False) -> dict:
+         include_digest: bool = False, has_digest: bool = False) -> dict:
     prof, seen = None, set()
     if profile_id:
         p = get_profile(profile_id)
@@ -344,7 +398,8 @@ def feed(*, profile_id: str | None = None, profile: dict | None = None, filters:
                     db.events.c.profile_id == profile_id, db.events.c.type.in_(["dismiss", "posted"]))).all()}
     elif profile:
         prof = {"data": _clean_profile(profile), "weights": {}}
-    cond = _where(since_hours=since_hours, filters=filters, include_untagged=include_untagged, exclude=seen)
+    cond = _where(since_hours=since_hours, filters=filters, include_untagged=include_untagged, exclude=seen,
+                  has_digest=has_digest)
     pool = _fetch(cond, [db.stories.c.updated_at.desc()], FEED_POOL, include_digest=include_digest)
     ranked = rank.build_feed(pool, prof, {}, limit, db.utcnow())
     return {"profile_id": profile_id, "count": len(ranked), "items": _strip(ranked)}

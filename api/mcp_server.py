@@ -54,15 +54,25 @@ async def get_taxonomy() -> dict:
 
 # ------------------------------------------------------------------ stories
 @mcp.tool(description="List recent stories with optional taxonomy filters. sort: latest | trending | postability. "
-                      "Filters take lists, e.g. category=['AI','Fintech'].")
+                      "Filters take lists, e.g. category=['AI','Fintech']. has_digest=true returns only stories whose "
+                      "digest is already written (what an app homepage should show); include_digest adds it.")
 async def list_stories(category: list[str] | None = None, news_type: list[str] | None = None,
                        audience: list[str] | None = None, region: list[str] | None = None,
                        tone: list[str] | None = None, source_id: str | None = None, sort: str = "latest",
                        since_hours: int = 72, min_sources: int = 1, min_postability: int = 0,
+                       has_digest: bool = False, include_digest: bool = False,
                        limit: int = 20, offset: int = 0) -> dict:
     return await _run(service.list_stories, category=category, news_type=news_type, audience=audience, region=region,
                       tone=tone, source_id=source_id, sort=sort, since_hours=since_hours, min_sources=min_sources,
-                      min_postability=min_postability, limit=min(limit, 100), offset=offset)
+                      min_postability=min_postability, has_digest=has_digest, include_digest=include_digest,
+                      limit=min(limit, 100), offset=offset)
+
+
+@mcp.tool(description="Incremental export for an app's own database: stories whose digest was stored or changed since "
+                      "`cursor` (full digest included), oldest change first, up to 500 per call. Save next_cursor and "
+                      "call again until has_more is false; upsert by id. No cursor = start since_hours ago. No AI call.")
+async def sync_stories(cursor: str | None = None, since_hours: int = 72, limit: int = 200) -> dict:
+    return await _run(service.sync, cursor=cursor, since_hours=since_hours, limit=min(limit, 500))
 
 
 @mcp.tool(description="Keyword search across headlines, summaries and named entities of recent stories.")
@@ -82,7 +92,7 @@ async def get_story(story_id: str) -> dict:
 async def get_story_digest(story_id: str, generate: bool = True) -> dict:
     try:
         current = await anyio.to_thread.run_sync(service.get_digest, story_id)
-        if generate and current["status"] in ("not_ready", "updating"):
+        if generate and current["status"] == "not_ready":       # written once; never rewritten on read
             await digest.generate_on_demand(runtime.get_fetcher(), story_id)
             current = await anyio.to_thread.run_sync(service.get_digest, story_id)
         return current
@@ -101,10 +111,11 @@ async def get_trending(hours: int = 24, limit: int = 15, category: list[str] | N
                       "Each item has rank.score with its parts so you can explain why it ranks there.")
 async def get_feed(profile_id: str | None = None, profile: dict | None = None, category: list[str] | None = None,
                    region: list[str] | None = None, since_hours: int = 72, limit: int = 20,
-                   include_digest: bool = False) -> dict:
+                   include_digest: bool = False, has_digest: bool = False) -> dict:
     filters = {"category": category, "region": region}
     return await _run(service.feed, profile_id=profile_id, profile=profile, filters=filters,
-                      since_hours=since_hours, limit=min(limit, 100), include_digest=include_digest)
+                      since_hours=since_hours, limit=min(limit, 100), include_digest=include_digest,
+                      has_digest=has_digest)
 
 
 @mcp.tool(description="Create or update a user profile (profile_id = the app's user id). Values must come from get_taxonomy.")

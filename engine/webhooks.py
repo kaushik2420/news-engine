@@ -1,6 +1,6 @@
 """Outbound webhooks: the engine pushes events to the app instead of the app polling.
 
-Events: story.created, story.tagged, story.trending
+Events: story.created, story.tagged, story.trending, story.ready (its digest is stored and readable)
 Each POST carries header X-Engine-Signature: sha256=<hex HMAC of the raw body with the webhook secret>.
 Deliveries are queued (outbox) and retried with exponential backoff, up to 8 attempts.
 """
@@ -18,7 +18,7 @@ from sqlalchemy import select
 from . import db
 
 log = logging.getLogger("engine.webhooks")
-EVENTS = ["story.created", "story.tagged", "story.trending"]
+EVENTS = ["story.created", "story.tagged", "story.trending", "story.ready"]
 MAX_ATTEMPTS = 8
 
 

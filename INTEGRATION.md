@@ -47,7 +47,8 @@ Or commit a `.mcp.json` (keep the key in an env var, not in git):
 |---|---|
 | `engine_status` | worker heartbeat, LLM on/off, counts, queues |
 | `get_taxonomy` | every valid filter value + platforms + event types |
-| `list_stories` | filtered stories (`category`, `news_type`, `audience`, `region`, `tone`, `source_id`, `sort`) |
+| `list_stories` | filtered stories (`category`, `news_type`, `audience`, `region`, `tone`, `source_id`, `sort`, `has_digest`, `include_digest`) |
+| `sync_stories` | stories whose digest is new/changed since a cursor, full digest included (for the app's own database) |
 | `search_stories` | keyword search over headlines, summaries, entities |
 | `get_story` | one story with all source articles |
 | `get_trending` | stories covered by 2+ outlets, most-covered first |
@@ -74,6 +75,8 @@ GET    /v1/taxonomy                      valid filter values, platforms, event t
 GET    /v1/stories                       filters: category news_type audience region tone shelf_life
                                          source_id q since_hours min_sources min_postability
                                          sort=latest|trending|postability limit offset
+                                         has_digest=true (only stories whose digest is written) include_digest
+GET    /v1/sync?cursor=...&limit=200     changes since your cursor, full digests, for the app's own DB (3d)
 GET    /v1/stories/trending              ?hours=24
 GET    /v1/search?q=...                  keyword search
 GET    /v1/stories/{id}                  one story, all articles, digest
@@ -146,8 +149,11 @@ words from the full text of every outlet covering it, with each claim attributed
   paused (e.g. the Anthropic account is out of credits; the engine retries by itself every 10 minutes), or
   no usable text for this story. It is never an error response: show the card with its source links instead.
 - Lists and feeds: add `include_digest=true` to get `digest` on every item (heavier responses).
-- **Digests are pre-written and stored.** The worker writes one for every story updated in the last 48h
-  (best stories first: most outlets, then postability), 4 at a time, up to `DIGEST_PER_HOUR` (default 240).
+- **Digests are written once and stored.** The worker writes one for every story updated in the last 48h
+  (best stories first: most outlets, then postability), 8 at a time, up to `DIGEST_PER_HOUR` (default 600).
+  One AI call per story, ever: reading it again (any route, any number of times) never calls the AI, and when
+  another outlet joins later the digest is kept (`DIGEST_REFRESH_ON_NEW_OUTLET=1` changes that). Only an admin
+  `POST /v1/stories/{id}/digest` rewrites one.
   So the app should READ them, not wait for them: use `include_digest=true` on lists/feeds, or
   `GET /v1/stories/{id}/digest?generate=false` (MCP: `get_story_digest(generate=false)`). Leave generate on
   only as a fallback for an older story. Needs `ANTHROPIC_API_KEY` on the worker.
@@ -158,6 +164,24 @@ words from the full text of every outlet covering it, with each claim attributed
 
 **Reading view rule:** show the digest `body`, then "Reported by" with each `sources[].name` linked to
 its `url`. Keep the link to the originals visible.
+
+## 3d. Keeping the app's own copy (recommended for the homepage)
+
+Don't build the homepage from "the newest N stories": news arrives faster than digests are written, so the
+newest stories are mostly not written yet. Instead, keep your own table of written stories and render from it.
+
+1. **First run:** `GET /v1/sync?since_hours=72&limit=500`. Upsert every item by `id` (the item is the full
+   story object with `digest`, `tags`, `thumbnail`, `links`, `ready_at`). Repeat with `cursor=next_cursor`
+   while `has_more` is true. Store the last `next_cursor`.
+2. **Then every 2-5 minutes** (or when a `story.ready` webhook arrives): `GET /v1/sync?cursor=<saved>`, upsert,
+   save the new `next_cursor`. An item comes back only if its digest was stored or changed since your cursor.
+3. **Homepage / feeds:** query your own table (order by `published_at` or `ready_at`, filter on `tags`). Keep
+   rows as long as you like; the engine keeps stories for 30 days.
+4. **Personalised ranking:** the engine's feed can do it too: `POST /v1/feed {..., "has_digest": true,
+   "include_digest": true, "limit": 200}` returns only written stories.
+
+Every synced story already has its digest, so the reading view never waits and never calls the AI.
+`story.ready` webhook payload: `{story_id, card_title, ready_at}`.
 
 ## 4. The story object (what the app renders)
 
@@ -196,7 +220,8 @@ Posts written from briefs must add the user's own view and credit the sources li
 
 ## 5. Webhooks
 
-Events: `story.created`, `story.tagged`, `story.trending` (fires once when a story reaches `TRENDING_SOURCE_COUNT` outlets).
+Events: `story.created`, `story.tagged`, `story.trending` (fires once when a story reaches `TRENDING_SOURCE_COUNT` outlets),
+`story.ready` (its digest is written and stored: time to sync it).
 
 ```
 POST <your url>

@@ -175,18 +175,30 @@ def _copied(body: str, arts: list[dict]) -> bool:
     return bool(grams(body) & src)
 
 
-async def generate(fetcher: Fetcher, story_id: str) -> dict:
-    """Build and store the digest for one story. Raises LLMUnavailable without a key."""
+CLAIMABLE = (None, "pending", "stale")      # failed/skipped stay as they are unless an admin forces a rewrite
+
+
+async def generate(fetcher: Fetcher, story_id: str, force: bool = False) -> dict:
+    """Build and store the digest for one story: ONE AI call per story, ever (plus a retry if the draft breaks a rule).
+    A story that already has a digest, or is being written by another request, is returned as is with no AI call.
+    force=True (admin) rewrites an existing digest. Raises LLMUnavailable without a key."""
     if not llm.available():
         raise llm.LLMUnavailable("digests need ANTHROPIC_API_KEY on the engine")
     why = llm.paused()
     if why:
         raise llm.LLMPaused(why)
-    with db.get_engine().begin() as c:                       # claim
-        before = c.execute(select(db.stories.c.digest_status, db.stories.c.digest_attempts)
-                           .where(db.stories.c.id == story_id)).first()
-        c.execute(db.stories.update().where(db.stories.c.id == story_id).values(
-            digest_attempts=func.coalesce(db.stories.c.digest_attempts, 0) + 1, digest_status="working"))
+    st = db.stories.c
+    with db.get_engine().begin() as c:                       # atomic claim: only one writer per story
+        before = c.execute(select(st.digest_status, st.digest_attempts).where(st.id == story_id)).first()
+        if before is None:
+            return {"story_id": story_id, "status": "not_found"}
+        cond = [st.id == story_id, st.digest_status.is_distinct_from("working")]
+        if not force:
+            cond.append(or_(st.digest_status.is_(None), st.digest_status.in_([s for s in CLAIMABLE if s])))
+        claimed = c.execute(db.stories.update().where(*cond).values(
+            digest_attempts=func.coalesce(st.digest_attempts, 0) + 1, digest_status="working")).rowcount
+    if not claimed:
+        return {"story_id": story_id, "status": "already_" + str(before.digest_status), "reused": True}
     try:
         return await _write(fetcher, story_id)
     except llm.LLMPaused:
@@ -224,14 +236,20 @@ async def _write(fetcher: Fetcher, story_id: str) -> dict:
 
 
 def _store(story_id: str, digest: dict | None, status: str, reason: str | None) -> dict:
-    values = {"digest_status": status, "digest_at": db.utcnow()}
+    now = db.utcnow()
+    values = {"digest_status": status, "digest_at": now}
     if digest is not None:
         values["digest"] = digest
         values["digest_version"] = digest.get("version", VERSION)
+        values["ready_at"] = now
     elif reason:
         values["digest"] = {"error": reason}
     with db.get_engine().begin() as c:
         c.execute(db.stories.update().where(db.stories.c.id == story_id).values(**values))
+        if digest is not None:
+            from . import webhooks
+            webhooks.enqueue(c, "story.ready", {"story_id": story_id, "card_title": digest.get("card_title"),
+                                                "ready_at": db.iso(now)})
     return {"story_id": story_id, "status": status, **({"reason": reason} if reason else {}),
             **({"word_count": digest["word_count"]} if digest else {})}
 
@@ -275,7 +293,8 @@ async def add_takeaways(story_id: str) -> bool:
         return False
     dg = {**dg, **tk, "version": VERSION}
     with db.get_engine().begin() as c:
-        c.execute(db.stories.update().where(db.stories.c.id == story_id).values(digest=dg, digest_version=VERSION))
+        c.execute(db.stories.update().where(db.stories.c.id == story_id).values(
+            digest=dg, digest_version=VERSION, ready_at=db.utcnow()))
     return True
 
 
@@ -340,7 +359,10 @@ async def digest_pending(fetcher: Fetcher, limit: int | None = None) -> dict:
 
 
 def mark_stale(conn, story_id: str) -> None:
-    """Called when a new outlet joins a story that already has a digest."""
+    """Called when a new outlet joins a story that already has a digest. By default the digest is kept as written
+    (one AI call per story); the story's links still list every outlet. DIGEST_REFRESH_ON_NEW_OUTLET=1 rewrites it."""
+    if not S.settings.digest_refresh_on_new_outlet:
+        return
     conn.execute(db.stories.update().where(db.stories.c.id == story_id, db.stories.c.digest_status == "done")
                  .values(digest_status="stale", digest_attempts=0))
 
