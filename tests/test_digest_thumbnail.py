@@ -399,7 +399,9 @@ def test_backfill_reaches_older_stories_after_fresh_ones(engine_env, fake_llm, m
     fresh = [i for i in ids if i != old]
     with db.get_engine().begin() as c:
         c.execute(db.stories.update().where(db.stories.c.id == old).values(updated_at=now - timedelta(days=4)))
-    eligible = lambda: [r.id for r in db.get_engine().connect().execute(digest.eligible_query(now)).all()]
+    def eligible():
+        with db.get_engine().connect() as c:
+            return [r.id for r in c.execute(digest.eligible_query(now)).all()]
     assert old not in eligible()
     monkeypatch.setattr(settings.settings, "digest_backfill_from", db.iso(now - timedelta(days=5)))
     got = eligible()
