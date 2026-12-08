@@ -437,3 +437,26 @@ def test_journalist_writes_with_a_newsroom_brief_and_fixes_machine_voice(engine_
     assert not digest._tells(dg["body"]) and dg["version"] == 3
     assert digest._tells("Amid rising costs, this underscores the point.") == ["amid", "underscore"]
     assert digest._tells("He sat in the pyramid's shadow.") == []                         # whole words only
+
+
+def test_journalist_copy_never_talks_about_its_sources_and_has_no_subheads(engine_env, monkeypatch):
+    full_cycle(engine_env["fetcher"])
+    sid = whatsapp_id()
+    with db.get_engine().begin() as c:
+        c.execute(db.stories.update().where(db.stories.c.id == sid).values(digest=None, digest_status=None))
+    monkeypatch.setattr(llm, "available", lambda: True)
+    calls = []
+    para = "WhatsApp users can now schedule messages up to 14 days ahead, the company said on Tuesday. " * 12
+
+    def fake(prompt, model, max_tokens=1500, system=None):
+        calls.append(prompt)
+        leak = " The material does not say when it reaches India." if len(calls) == 1 else ""
+        return {"card_title": "WhatsApp lets users schedule messages", "dek": "A new feature.",
+                "body": para + "\n\nRollout begins in India\n\n" + para + leak, "key_points": ["x"],
+                "why_it_matters": "If you message across time zones, plan ahead.", "what_you_can_do": ["Update"],
+                "enough_material": True}
+    monkeypatch.setattr(llm, "complete_json", fake)
+    run(digest.generate(engine_env["fetcher"], sid))
+    assert len(calls) == 2 and '"the material"' in calls[1]
+    body = service.get_digest(sid)["digest"]["body"]
+    assert "Rollout begins in India" not in body and "material" not in body

@@ -51,6 +51,9 @@ HOW YOU WORK
 - Fairness: give each side's position as the material states it. No adjectives that pass judgement, no
   editorialising, no loaded words. Sensitive stories (deaths, crime, conflict, disaster): calm, factual,
   respectful, no graphic detail, never sensational.
+- Readers never see your sources, so never refer to them as "the material", "the article(s)", "the report(s)
+  provided" or "the information available". Say what is known and who said it; for gaps, say what has not been
+  disclosed ("police have not said how he died").
 - Your own words, always. Never reuse a source's sentences or distinctive phrases. At most one short direct
   quote (under 15 words) when the exact words matter, attributed to the speaker.
 
@@ -105,6 +108,23 @@ MACHINE_TELLS = [
     "fast-paced", "shed light", "paves the way", "paving the way", "comes as", "marks a", "a reminder that",
     "in today's", "it remains to be seen", "only time will tell", "a stark reminder",
 ]
+
+
+# Meta phrases that leak the writing process into reader copy. One is enough for a rewrite.
+META_TELLS = ["the material", "the articles", "the article", "reports provided", "the information available",
+              "the information provided", "the source text", "the sources provided", "based on the provided"]
+
+
+def _meta(text: str) -> list[str]:
+    low = (text or "").lower()
+    return [t for t in META_TELLS if t in low]
+
+
+def _strip_subheads(body: str) -> str:
+    """Drop intertitles the model sometimes adds (short lines with no sentence punctuation)."""
+    paras = [p.strip() for p in body.split("\n\n") if p.strip()]
+    keep = [p for p in paras if not (len(p.split()) <= 10 and not re.search(r"[.!?\"'’”)]$", p))]
+    return "\n\n".join(keep)
 
 
 def _tells(text: str) -> list[str]:
@@ -207,7 +227,7 @@ def _prompt(arts: list[dict]) -> str:
 
 def _validate(raw: dict, arts: list[dict]) -> dict:
     body = str(raw.get("body") or "").strip()
-    body = re.sub(r"\n{3,}", "\n\n", body)
+    body = _strip_subheads(re.sub(r"\n{3,}", "\n\n", body))
     out = {
         "card_title": str(raw.get("card_title") or "").strip()[:90] or None,
         "dek": str(raw.get("dek") or "").strip()[:300] or None,
@@ -292,9 +312,15 @@ async def _write(fetcher: Fetcher, story_id: str) -> dict:
     notes = []
     if dg["enough_material"] and kind == "full_text" and dg["word_count"] < cfg.digest_min_words * 0.8:
         notes.append(f"it has only {dg['word_count']} words, and the material supports {cfg.digest_min_words}+")
-    tells = _tells(" ".join([dg["body"], dg.get("card_title") or "", dg.get("dek") or ""]))
+    copy = " ".join([dg["body"], dg.get("card_title") or "", dg.get("dek") or "", dg.get("why_it_matters") or "",
+                     " ".join(dg.get("what_you_can_do") or [])])
+    tells = _tells(copy)
     if len(tells) >= 2:
         notes.append("it reads machine-written; cut these phrases and say it plainly: " + ", ".join(tells))
+    meta = _meta(copy)
+    if meta:
+        notes.append("readers never see your sources, so remove every mention of " + ", ".join(f'"{m}"' for m in meta)
+                     + " and say instead what is known, what has not been disclosed, and who said it")
     if notes:
         dg = await draft("\n\nEDITOR'S NOTE on your first draft: " + "; ".join(notes) + ". File a new version.")
     if _copied(dg["body"], arts):
