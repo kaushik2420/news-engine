@@ -192,7 +192,8 @@ def eligible_query(now):
         st.digest_attempts < 3, st.tag_status != "pending",      # rule tags are enough to write a digest
         or_(st.is_roundup.is_(None), st.is_roundup.is_(False)),
         st.updated_at >= start)
-        .order_by(case((st.updated_at >= fresh_from, 0), else_=1),             # fresh news never waits
+        .order_by(case((st.digest_status == "stale", 1), else_=0),            # rewrites come after unwritten stories
+                  case((st.updated_at >= fresh_from, 0), else_=1),             # fresh news never waits
                   case((st.updated_at >= fresh_from, st.source_count), else_=0).desc(),
                   st.postability.desc(), st.updated_at.desc()))
 

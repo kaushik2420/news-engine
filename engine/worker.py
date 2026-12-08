@@ -142,6 +142,17 @@ def _clean_meta_in_stored_digests() -> int:
     return n
 
 
+def _rewrite_recent_in_journalist_voice() -> int:
+    """Queue summaries from the last 72 hours written before the AI journalist for a rewrite. Status "stale" keeps
+    the old summary on show until the new one replaces it."""
+    from datetime import timedelta
+    st = db.stories.c
+    with db.get_engine().begin() as c:
+        return c.execute(db.stories.update().where(
+            st.digest_status == "done", or_(st.digest_version.is_(None), st.digest_version < 3),
+            st.updated_at >= db.utcnow() - timedelta(hours=72)).values(digest_status="stale")).rowcount
+
+
 ONE_OFF_REQUEUES = {                                        # each runs once, on the first worker start that has it
     "2026-11-27-requeue-after-credits": _requeue_failed_tags,  # stories that failed while the AI had no credits
     "2026-12-01-requeue-tags": _requeue_failed_tags,           # tagging replies that broke before structured output
@@ -152,6 +163,7 @@ ONE_OFF_REQUEUES = {                                        # each runs once, on
     "2026-12-08-retry-copy-failures-2": _retry_todays_copy_failures,
     "2026-12-08-clean-meta-2": _clean_meta_in_stored_digests,
     "2026-12-08-retry-copy-failures-3": _retry_todays_copy_failures,
+    "2026-12-08-rewrite-72h-journalist": _rewrite_recent_in_journalist_voice,
 }
 
 

@@ -504,3 +504,21 @@ def test_last_copied_sentences_are_cut_not_the_whole_story():
     body = own + "\n\nThe minister said the new rules on electric scooters would come into force across all cities from January next year. Fines will rise."
     out = digest._drop_copied_sentences(body, src)
     assert not digest._copied(out, src) and out.endswith("Fines will rise.") and out.startswith("Scooter riders")
+
+
+def test_recent_old_style_digests_are_rewritten_after_new_stories(engine_env, fake_llm):
+    from engine import worker
+    full_cycle(engine_env["fetcher"])
+    ids = [s["id"] for s in service.list_stories(since_hours=72, limit=3)["items"]]
+    with db.get_engine().begin() as c:
+        c.execute(db.stories.update().values(digest_status="skipped"))
+        c.execute(db.stories.update().where(db.stories.c.id == ids[0]).values(digest_status="done", digest_version=2,
+                                                                              digest={"body": "old", "version": 2}))
+        c.execute(db.stories.update().where(db.stories.c.id == ids[1]).values(digest_status=None, digest=None))
+    assert worker._rewrite_recent_in_journalist_voice() == 1
+    assert service.get_story(ids[0])["digest_status"] == "updating"          # old one still shown meanwhile
+    with db.get_engine().connect() as c:
+        order = [r.id for r in c.execute(digest.eligible_query(db.utcnow())).all()]
+    assert order == [ids[1], ids[0]]                                          # unwritten story first
+    run(digest.digest_pending(engine_env["fetcher"]))
+    assert service.get_digest(ids[0])["digest"]["version"] == digest.VERSION
