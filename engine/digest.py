@@ -116,7 +116,9 @@ MACHINE_TELLS = [
 # Meta phrases that leak the writing process into reader copy. One is enough for a rewrite.
 META_TELLS = ["the material", "the articles", "the article", "reports provided", "the information available",
               "the information provided", "the source text", "the sources provided", "based on the provided",
-              "the reporting in front", "the details available", "the reporting does not", "the reporting doesn't"]
+              "the reporting in front", "the details available", "the reporting does not", "the reporting doesn't",
+              "in the report as", "the report does not", "the report doesn't", "the reports do not",
+              "the reports don't", "not included in the report"]
 
 
 def _drop_meta_sentences(text: str) -> str:
