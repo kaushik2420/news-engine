@@ -163,6 +163,25 @@ words from the full text of every outlet covering it, with each claim attributed
   Earlier digests keep their wording (each story is written once).
 - **Catch-up after an outage:** set `DIGEST_BACKFILL_FROM` (UTC, e.g. `2026-12-03T18:30:00`) on the worker to
   also write digests for older stories, after the fresh ones. Remove it when done.
+- **Reader panels for a graphic layout** (digest version 4). Render these as designed components, not bullet
+  lists (the plain `key_points` / `what_you_can_do` strings remain for older clients):
+  - `digest.key_facts`: `[{label, value, context}]`, 2-4 stat cards (e.g. label "Jobless rate", value
+    "5% by June 2027", context "up from 4.9% now"). Big `value`, small `label`, muted `context`.
+  - `digest.bottom_line`: one sentence; the headline of the "What it means" panel.
+  - `digest.why_it_matters`: 2-3 sentences under it.
+  - `digest.impact`: `[{who, effect, direction}]`, 1-3 tiles; `direction` is positive | negative | mixed |
+    uncertain (colour or arrow it; never only by colour).
+  - `digest.actions`: `[{text, type, timing}]`, 2-3 steps; `type` is check | plan | follow | discuss | learn |
+    support | protect (pick an icon), `timing` is now | this week | this month | ongoing (a small chip).
+  Summaries written before version 4 get the panels added automatically (one small AI call each).
+- **Photos** (`story.photo`, `story.hero_image`): the engine looks for a freely licensed photo of the story's
+  subject on Wikimedia Commons (CC0 / public domain / CC BY / CC BY-SA, no trademark or personality-rights flags).
+  `photo = {url, width, height, credit, author, license, license_url, source_url, provider}` or null. Sensitive
+  stories (crime, conflict, disasters, private people) never get one. **Use `hero_image` for the card and the
+  story header**: `{kind: "photo"|"illustration", url, width, height, credit, credit_url}`, the photo when there
+  is one, else the engine's drawn thumbnail. When `kind` is "photo", show `credit` on or under the image
+  (e.g. "Photo: Jane Doe / CC BY-SA 4.0, via Wikimedia Commons") linked to `credit_url`; the licence requires it.
+  Don't use `image` (the publisher's own photo) unless you have the publisher's permission.
 - **The "so what" for the reader** (digest version 2): `digest.why_it_matters` (2-3 sentences on who is
   affected and how) and `digest.what_you_can_do` (2-4 short practical steps). Show them under the body,
   e.g. "What this means for you" and "What you can do". Digests written before this get the two fields
@@ -212,6 +231,8 @@ Every synced story already has its digest, so the reading view never waits and n
   "thumbnail": {"wide": "https://<engine-host>/thumbnails/a643f883d73f4785.png",
                 "square": "https://<engine-host>/thumbnails/a643f883d73f4785.png?size=square"},
   "image_credit": "TechCrunch",        // owner of `image` (publisher photo): show only with credit/permission
+  "photo": {"url": "https://upload.wikimedia.org/...", "credit": "Jane Doe / CC BY-SA 4.0, via Wikimedia Commons", ...},
+  "hero_image": {"kind": "photo", "url": "...", "width": 1200, "height": 780, "credit": "...", "credit_url": "..."},
   "digest_status": "ready",            // ready | updating | not_ready | unavailable
   "digest": {...},                     // only in get_story / ?include_digest=true (see 3c)
   "links": [{"source": "TechCrunch", "source_id": "techcrunch", "url": "https://..."}],

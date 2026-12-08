@@ -20,14 +20,14 @@ from datetime import timedelta
 
 from sqlalchemy import case, func, or_, select
 
-from . import db, llm
+from . import db, llm, photos
 from . import settings as S
 from .extract import extract
 from .fetch import Fetcher
 
 log = logging.getLogger("engine.digest")
-VERSION = 3                     # 2: adds why_it_matters + what_you_can_do; 3: written by the AI journalist
-TAKEAWAYS_VERSION = 2           # digests older than this lack the "so what" fields and get them added
+VERSION = 4                     # 2: why_it_matters + what_you_can_do; 3: AI journalist; 4: structured panels + photo
+STRUCTURE_VERSION = 4           # digests older than this get the structured panels (and a photo) added
 MAX_TOKENS = 4000
 MAX_ARTICLES = 4
 PER_ARTICLE_CHARS = 4000
@@ -85,22 +85,37 @@ ASSIGNMENT: Write this story for our readers in {min_words}-{max_words} words, a
 editor. If the reporting is too thin for {min_words} words, write a shorter, tight story and set
 "enough_material": false. Never pad.
 
-Then write the reader service box, in the same human voice:
-- why_it_matters: 2-3 sentences, spoken to the reader ("If you ...", "People who ..."), on who is affected and how:
-  money, work, health, travel, rights, community. Reason only from the reporting; if the effect on ordinary
-  people is small or uncertain, say that honestly instead of inflating it.
-- what_you_can_do: 2-4 concrete, useful steps, each under 20 words, starting with a verb. Specific to this story,
-  not generic advice. Safe: no financial, legal or medical instructions (suggest asking an adviser instead), no
-  political persuasion, nothing that exploits a tragedy. For distant news, sensible steps are fine (follow a
-  named official update, check a specific service, support verified relief efforts).
+Then build the reader panels that sit under your story. Write them like the "What it means" panel in the
+Financial Times or The Economist: precise, adult, specific to this story. No cheerleading, no "you might want
+to", no generic advice ("stay informed", "follow the news", "be aware"), no exclamation marks, no emoji.
+- key_facts: 2-4 facts a designer can show as stat cards. Prefer numbers. label: 2-4 words; value: the figure or
+  short fact, max 6 words (e.g. "5% by June 2027", "Rs 500 crore", "840 buses"); context: max 14 words.
+- bottom_line: one sentence, max 25 words: what this changes, and for whom.
+- why_it_matters: 2-3 sentences expanding the bottom line. Reason only from the reporting; if the effect on most
+  people is small or uncertain, say so plainly instead of inflating it.
+- impact: 1-3 groups. who: 2-4 words (e.g. "Job seekers", "Delhi commuters", "Small exporters"); effect: max 22
+  words, concrete; direction: "positive", "negative", "mixed" or "uncertain".
+- actions: 2-3 steps that are specific to this story and useful to someone affected. text: max 16 words, starts
+  with a verb, names the specific thing to check or do; type: check | plan | follow | discuss | learn | support |
+  protect; timing: now | this week | this month | ongoing. Safe: no financial, legal or medical instructions
+  (point to an adviser), no political persuasion, nothing that exploits a tragedy. If nothing useful applies to
+  most readers (distant or purely informational news), give one "follow" step naming the official source.
+- photo_query: 2-5 words naming one concrete, photographable subject from the story for a search of freely
+  licensed photos: a place, landmark, building, institution, vehicle or product, or a named public figure acting
+  in a public role (e.g. "Reserve Bank of India building", "Blue Mountains New South Wales", "Ashok Leyland
+  electric bus"). null for stories about private individuals, victims, minors, crime, accidents or disasters.
 
 Return these fields (through the respond tool):
 {{"card_title": "a newsroom headline: specific subject + strong verb, sentence case, max 70 characters, no clickbait, no colon tricks",
   "dek": "one sentence, max 30 words, adds what the headline doesn't: the key number, the consequence or the next step",
   "body": "the story as plain paragraphs separated by blank lines (no headings, no bullets)",
   "key_points": ["3 to 5 short factual bullets a reader could skim"],
-  "why_it_matters": "2-3 sentences to the reader",
-  "what_you_can_do": ["2 to 4 short steps, each starting with a verb"],
+  "key_facts": [{{"label": "...", "value": "...", "context": "..."}}],
+  "bottom_line": "one sentence",
+  "why_it_matters": "2-3 sentences",
+  "impact": [{{"who": "...", "effect": "...", "direction": "positive|negative|mixed|uncertain"}}],
+  "actions": [{{"text": "...", "type": "check|plan|follow|discuss|learn|support|protect", "timing": "now|this week|this month|ongoing"}}],
+  "photo_query": "2-5 words or null",
   "enough_material": true}}"""
 
 # Phrases that make copy read as machine-written. Two or more in a draft earn one rewrite.
@@ -151,18 +166,31 @@ def _tells(text: str) -> list[str]:
     return [t for t in MACHINE_TELLS if re.search(r"\b" + re.escape(t), low)]
 
 
-TAKEAWAYS_PROMPT = """This app helps people see what a news story means for them and act on it. Below is a digest
-of one story (already written from the reporting). Using ONLY what it says:
-- why_it_matters: 2-3 plain sentences on who is affected and how (money, work, health, travel, rights, community).
-  If the effect is uncertain, say so. No new facts or numbers.
-- what_you_can_do: 2-4 short, concrete, safe steps a reader could take, each under 20 words. No financial, legal
-  or medical instructions (suggest an adviser instead), no political persuasion, nothing that exploits a tragedy.
+PANELS_PROMPT = """Below is a story you filed earlier. Build the reader panels that sit under it, using ONLY what
+the story says. Write them like the "What it means" panel in the Financial Times or The Economist: precise, adult,
+specific to this story. No cheerleading, no generic advice ("stay informed", "follow the news"), no exclamation marks.
+- key_facts: 2-4 stat-card facts, numbers preferred. label 2-4 words; value max 6 words; context max 14 words.
+- bottom_line: one sentence, max 25 words: what this changes, and for whom.
+- why_it_matters: 2-3 sentences expanding it; if the effect on most people is small or uncertain, say so.
+- impact: 1-3 groups: who (2-4 words), effect (max 22 words), direction (positive|negative|mixed|uncertain).
+- actions: 2-3 story-specific steps: text (max 16 words, starts with a verb), type (check|plan|follow|discuss|learn|
+  support|protect), timing (now|this week|this month|ongoing). No financial, legal or medical instructions, no
+  political persuasion, nothing that exploits a tragedy.
+- photo_query: 2-5 words naming one photographable subject (place, landmark, building, institution, vehicle,
+  product, or a named public figure in a public role); null for private individuals, victims, minors, crime,
+  accidents or disasters.
 
 STORY: {title}
 {body}
 
 Return these fields (through the respond tool):
-{{"why_it_matters": "...", "what_you_can_do": ["..."]}}"""
+{{"key_facts": [{{"label": "...", "value": "...", "context": "..."}}], "bottom_line": "...", "why_it_matters": "...",
+  "impact": [{{"who": "...", "effect": "...", "direction": "..."}}],
+  "actions": [{{"text": "...", "type": "...", "timing": "..."}}], "photo_query": "... or null"}}"""
+
+DIRECTIONS = {"positive", "negative", "mixed", "uncertain"}
+ACTION_TYPES = {"check", "plan", "follow", "discuss", "learn", "support", "protect"}
+TIMINGS = {"now", "this week", "this month", "ongoing"}
 
 
 def _words(text: str) -> int:
@@ -253,7 +281,7 @@ def _validate(raw: dict, arts: list[dict]) -> dict:
         "dek": str(raw.get("dek") or "").strip()[:300] or None,
         "body": body,
         "key_points": [str(k).strip()[:200] for k in (raw.get("key_points") or []) if str(k).strip()][:5],
-        **_takeaways(raw),
+        **_panels(raw),
         "word_count": _words(body),
         "enough_material": bool(raw.get("enough_material", True)),
         "sources": [{"name": a["outlet"], "url": a["url"]} for a in arts],
@@ -263,12 +291,42 @@ def _validate(raw: dict, arts: list[dict]) -> dict:
     return out
 
 
-def _takeaways(raw: dict) -> dict:
-    steps = raw.get("what_you_can_do") or []
-    if isinstance(steps, str):
-        steps = [s.strip(" -•") for s in steps.split("\n")]
-    return {"why_it_matters": str(raw.get("why_it_matters") or "").strip()[:700] or None,
-            "what_you_can_do": [str(s).strip()[:200] for s in steps if str(s).strip()][:4]}
+def _clip(v, n: int) -> str:
+    return re.sub(r"\s+", " ", str(v or "")).strip()[:n]
+
+
+def _panels(raw: dict) -> dict:
+    """The structured reader panels (version 4), cleaned. Legacy what_you_can_do is derived from actions."""
+    facts = []
+    for f in raw.get("key_facts") or []:
+        if isinstance(f, dict) and _clip(f.get("label"), 40) and _clip(f.get("value"), 60):
+            facts.append({"label": _clip(f["label"], 40), "value": _clip(f["value"], 60),
+                          "context": _clip(f.get("context"), 140) or None})
+    impact = []
+    for i in raw.get("impact") or []:
+        if isinstance(i, dict) and _clip(i.get("who"), 40) and _clip(i.get("effect"), 200):
+            d = _clip(i.get("direction"), 20).lower()
+            impact.append({"who": _clip(i["who"], 40), "effect": _clip(i["effect"], 200),
+                           "direction": d if d in DIRECTIONS else "uncertain"})
+    actions = []
+    for a in raw.get("actions") or []:
+        if isinstance(a, str):
+            a = {"text": a}
+        if isinstance(a, dict) and _clip(a.get("text"), 160):
+            t, w = _clip(a.get("type"), 20).lower(), _clip(a.get("timing"), 20).lower()
+            actions.append({"text": _clip(a["text"], 160), "type": t if t in ACTION_TYPES else "follow",
+                            "timing": w if w in TIMINGS else "ongoing"})
+    legacy = raw.get("what_you_can_do") or []
+    if isinstance(legacy, str):
+        legacy = [x.strip(" -•") for x in legacy.split("\n")]
+    if not actions:
+        actions = [{"text": _clip(x, 160), "type": "follow", "timing": "ongoing"} for x in legacy if _clip(x, 160)]
+    pq = raw.get("photo_query")
+    pq = _clip(pq, 80) if isinstance(pq, str) and pq.strip().lower() not in ("", "null", "none") else None
+    return {"key_facts": facts[:4], "bottom_line": _clip(raw.get("bottom_line"), 240) or None,
+            "why_it_matters": _clip(raw.get("why_it_matters"), 700) or None,
+            "impact": impact[:3], "actions": actions[:3],
+            "what_you_can_do": [a["text"] for a in actions[:3]], "photo_query": pq}
 
 
 def _copied_runs(body: str, arts: list[dict]) -> list[str]:
@@ -413,16 +471,18 @@ async def _write(fetcher: Fetcher, story_id: str) -> dict:
     if not dg["body"]:
         return _store(story_id, None, "failed", "empty draft")
     dg.update(material=kind, model=cfg.digest_model, generated_at=db.iso(db.utcnow()))
-    return _store(story_id, dg, "done", None)
+    photo = await photo_for(fetcher, story_id, dg.get("photo_query"))
+    return _store(story_id, dg, "done", None, photo=photo)
 
 
-def _store(story_id: str, digest: dict | None, status: str, reason: str | None) -> dict:
+def _store(story_id: str, digest: dict | None, status: str, reason: str | None, photo: dict | None = None) -> dict:
     now = db.utcnow()
     values = {"digest_status": status, "digest_at": now}
     if digest is not None:
         values["digest"] = digest
         values["digest_version"] = digest.get("version", VERSION)
         values["ready_at"] = now
+        values["photo"] = photo
     elif reason:
         values["digest"] = {"error": reason}
     with db.get_engine().begin() as c:
@@ -460,29 +520,49 @@ async def generate_on_demand(fetcher: Fetcher, story_id: str) -> None:
         _failed_try(story_id, e)
 
 
-async def add_takeaways(story_id: str) -> bool:
-    """Upgrade a version-1 digest with why_it_matters + what_you_can_do (one small call, body unchanged)."""
+async def photo_for(fetcher: Fetcher, story_id: str, query: str | None) -> dict | None:
+    """A free-licensed photo for the story, or None (sensitive story, no subject, or nothing suitable found)."""
+    if not query:
+        return None
+    with db.get_engine().connect() as c:
+        tags = c.execute(select(db.stories.c.tags).where(db.stories.c.id == story_id)).scalar() or {}
+    from .thumbnail import is_sensitive
+    if is_sensitive(tags if isinstance(tags, dict) else {}):
+        return None
+    try:
+        return await photos.find(fetcher, query)
+    except Exception as e:                                # a photo is a nice-to-have: never fail the digest
+        log.info("photo lookup failed for %s: %s", story_id, e)
+        return None
+
+
+async def add_panels(fetcher: Fetcher, story_id: str) -> bool:
+    """Upgrade an earlier digest with the structured reader panels and a photo (one small call, body unchanged)."""
     with db.get_engine().connect() as c:
         r = c.execute(select(db.stories.c.digest, db.stories.c.headline).where(db.stories.c.id == story_id)).first()
     dg = digest_json(r.digest) if r else None
     if not dg or not dg.get("body"):
         return False
-    raw = await asyncio.to_thread(llm.complete_json, TAKEAWAYS_PROMPT.format(
-        title=dg.get("card_title") or r.headline, body=dg["body"]), S.settings.digest_model, 1500, _system())
-    tk = _takeaways(raw)
-    if not tk["why_it_matters"]:
+    raw = await asyncio.to_thread(llm.complete_json, PANELS_PROMPT.format(
+        title=dg.get("card_title") or r.headline, body=dg["body"]), S.settings.digest_model, 2000, _system())
+    pn = _panels(raw)
+    if not pn["why_it_matters"] and not pn["key_facts"]:
         return False
-    dg = {**dg, **tk, "version": max(int(dg.get("version") or 1), TAKEAWAYS_VERSION)}
+    for f in ("why_it_matters", "bottom_line"):
+        if _meta(pn.get(f) or ""):
+            pn[f] = _drop_meta_sentences(pn[f])
+    dg = {**dg, **pn, "version": max(int(dg.get("version") or 1), STRUCTURE_VERSION)}
+    photo = await photo_for(fetcher, story_id, pn["photo_query"])
     with db.get_engine().begin() as c:
         c.execute(db.stories.update().where(db.stories.c.id == story_id).values(
-            digest=dg, digest_version=dg["version"], ready_at=db.utcnow()))
+            digest=dg, digest_version=dg["version"], ready_at=db.utcnow(), photo=photo))
     return True
 
 
 def upgrade_query(now):
     st = db.stories.c
-    return (select(st.id).where(st.digest_status.in_(["done", "stale"]),
-                                or_(st.digest_version.is_(None), st.digest_version < TAKEAWAYS_VERSION),
+    return (select(st.id).where(st.digest_status == "done",
+                                or_(st.digest_version.is_(None), st.digest_version < STRUCTURE_VERSION),
                                 st.updated_at >= now - timedelta(hours=S.settings.digest_window_hours))
             .order_by(st.source_count.desc(), st.updated_at.desc()))
 
@@ -528,9 +608,9 @@ async def digest_pending(fetcher: Fetcher, limit: int | None = None) -> dict:
         async def upgrade(sid):
             async with sem:
                 try:
-                    return await add_takeaways(sid)
+                    return await add_panels(fetcher, sid)
                 except Exception as e:
-                    log.warning("takeaways failed for %s: %s", sid, e)
+                    log.warning("panels upgrade failed for %s: %s", sid, e)
                     return False
         res = await asyncio.gather(*(upgrade(s) for s in up))
         out["upgraded"] = sum(1 for x in res if x)

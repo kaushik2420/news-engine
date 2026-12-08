@@ -36,6 +36,29 @@ def thumbnail_urls(story_id: str) -> dict:
     return {"wide": path, "square": path + "?size=square"}
 
 
+def _photo_of(r) -> dict | None:
+    p = getattr(r, "photo", None)
+    if isinstance(p, str):
+        import json
+        try:
+            p = json.loads(p)
+        except ValueError:
+            return None
+    if not p or not p.get("url"):
+        return None
+    return {k: p.get(k) for k in ("url", "width", "height", "credit", "author", "license", "license_url",
+                                  "source_url", "provider")}
+
+
+def _hero(r) -> dict:
+    p = _photo_of(r)
+    if p:
+        return {"kind": "photo", "url": p["url"], "width": p["width"], "height": p["height"], "credit": p["credit"],
+                "credit_url": p["source_url"]}
+    return {"kind": "illustration", "url": thumbnail_urls(r.id)["wide"], "width": 1200, "height": 630,
+            "credit": None, "credit_url": None}
+
+
 def _digest_of(r) -> dict | None:
     dg = getattr(r, "digest", None)
     if isinstance(dg, str):
@@ -80,6 +103,8 @@ def _story_out(r, arts: list, full: bool = False, include_digest: bool = False) 
         "thumbnail": thumbnail_urls(r.id),
         "image_credit": next((a["source_name"] for a in arts if a.get("image")), None),
         "digest_status": _digest_state(r),
+        "photo": _photo_of(r),                      # free-licensed photo with credit, or null
+        "hero_image": _hero(r),                     # what the card shows: the photo, else the drawn thumbnail
         "links": [{"source": a["source_name"], "source_id": a["source_id"], "url": a["url"]} for a in arts],
     }
     dg = _digest_of(r)

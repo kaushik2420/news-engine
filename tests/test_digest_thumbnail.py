@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from sqlalchemy import func, select
 
-from engine import db, digest, llm, service
+from engine import db, digest, llm, photos, service
 from tests.conftest import ADMIN, READ, full_cycle, run
 
 A = {"Authorization": f"Bearer {ADMIN}"}
@@ -303,22 +303,34 @@ def test_digest_carries_the_so_what(engine_env, fake_llm):
     assert dg["why_it_matters"].startswith("People") and len(dg["what_you_can_do"]) == 2 and dg["version"] == digest.VERSION
 
 
-def test_old_digests_get_takeaways_once_queue_is_empty(engine_env, fake_llm, monkeypatch):
+def test_old_digests_get_panels_and_photo_once_queue_is_empty(engine_env, fake_llm, monkeypatch):
     full_cycle(engine_env["fetcher"])
     sid = whatsapp_id()
-    run(digest.generate(engine_env["fetcher"], sid))
-    with db.get_engine().begin() as c:                      # pretend it is a version-1 digest; nothing else queued
+    with db.get_engine().begin() as c:                      # a version-3 digest; nothing else queued
         dg = digest.digest_json(c.execute(select(db.stories.c.digest).where(db.stories.c.id == sid)).scalar())
-        old = {k: v for k, v in dg.items() if k not in ("why_it_matters", "what_you_can_do")} | {"version": 1}
+        old = {k: v for k, v in dg.items() if k not in ("key_facts", "impact", "actions", "bottom_line")} | {"version": 3}
         c.execute(db.stories.update().values(digest_status="skipped"))
         c.execute(db.stories.update().where(db.stories.c.id == sid).values(digest=old, digest_status="done",
-                                                                           digest_version=None))
-    monkeypatch.setattr(llm, "complete_json", lambda *a, **k: {"why_it_matters": "Planning gets easier.",
-                                                              "what_you_can_do": ["Update the app"]})
+                                                                           digest_version=3))
+    monkeypatch.setattr(llm, "complete_json", lambda *a, **k: {
+        "key_facts": [{"label": "Schedule ahead", "value": "14 days", "context": "for chats and groups"}],
+        "bottom_line": "Scheduling arrives for WhatsApp users.", "why_it_matters": "Planning gets easier.",
+        "impact": [{"who": "Remote teams", "effect": "Can time messages for colleagues abroad.", "direction": "positive"}],
+        "actions": [{"text": "Update WhatsApp to the latest version", "type": "check", "timing": "now"}],
+        "photo_query": "WhatsApp logo"})
+    async def fake_find(fetcher, q):
+        return {"url": "https://upload.wikimedia.org/x.jpg", "width": 1200, "height": 800, "credit": "A / CC BY 4.0",
+                "author": "A", "license": "CC BY 4.0", "license_url": None, "source_url": "https://commons/x",
+                "provider": "Wikimedia Commons"}
+    monkeypatch.setattr(photos, "find", fake_find)
     out = run(digest.digest_pending(engine_env["fetcher"]))
     assert out["upgraded"] == 1
-    new = service.get_digest(sid)["digest"]
-    assert new["why_it_matters"] == "Planning gets easier." and new["body"] == old["body"] and new["version"] == 2
+    st = service.get_story(sid)
+    new = st["digest"]
+    assert new["key_facts"][0]["value"] == "14 days" and new["impact"][0]["direction"] == "positive"
+    assert new["actions"][0]["type"] == "check" and new["what_you_can_do"] == ["Update WhatsApp to the latest version"]
+    assert new["body"] == old["body"] and new["version"] == 4
+    assert st["photo"]["license"] == "CC BY 4.0" and st["hero_image"]["kind"] == "photo"
     assert run(digest.digest_pending(engine_env["fetcher"])).get("upgraded") == 0    # done once
 
 
@@ -442,7 +454,7 @@ def test_journalist_writes_with_a_newsroom_brief_and_fixes_machine_voice(engine_
     assert "senior news journalist" in calls[0][1] and "Sowhat" in calls[0][1]          # newsroom persona
     assert "EDITOR'S NOTE" in calls[1][0] and "pivotal" in calls[1][0]                    # told what to fix
     dg = service.get_digest(sid)["digest"]
-    assert not digest._tells(dg["body"]) and dg["version"] == 3
+    assert not digest._tells(dg["body"]) and dg["version"] == digest.VERSION
     assert digest._tells("Amid rising costs, this underscores the point.") == ["amid", "underscore"]
     assert digest._tells("He sat in the pyramid's shadow.") == []                         # whole words only
 
@@ -522,3 +534,50 @@ def test_recent_old_style_digests_are_rewritten_after_new_stories(engine_env, fa
     assert order == [ids[1], ids[0]]                                          # unwritten story first
     run(digest.digest_pending(engine_env["fetcher"]))
     assert service.get_digest(ids[0])["digest"]["version"] == digest.VERSION
+
+
+COMMONS_REPLY = {"query": {"pages": {
+    "1": {"index": 1, "title": "File:Logo of something.svg.png", "imageinfo": [{"mime": "image/png", "width": 2000,
+          "height": 1000, "thumburl": "https://upload.wikimedia.org/a.png", "descriptionurl": "https://c/a",
+          "extmetadata": {"LicenseShortName": {"value": "CC BY 4.0"}, "Restrictions": {"value": "trademarked"}}}]},
+    "2": {"index": 2, "title": "File:Reserve Bank of India, Mumbai.jpg", "imageinfo": [{"mime": "image/jpeg",
+          "width": 4000, "height": 2600, "thumburl": "https://upload.wikimedia.org/rbi.jpg", "thumbwidth": 1200,
+          "thumbheight": 780, "descriptionurl": "https://commons.wikimedia.org/wiki/File:RBI.jpg",
+          "extmetadata": {"LicenseShortName": {"value": "CC BY-SA 4.0"}, "LicenseUrl": {"value": "https://cc/by-sa"},
+                          "Artist": {"value": "<a href='x'>Jane Doe</a>"}, "Restrictions": {"value": ""}}}]},
+    "3": {"index": 3, "title": "File:Reserve Bank of India NC.jpg", "imageinfo": [{"mime": "image/jpeg",
+          "width": 4000, "height": 2600, "extmetadata": {"LicenseShortName": {"value": "CC BY-NC 2.0"}}}]},
+}}}
+
+
+def test_commons_photo_pick_respects_licence_restrictions_and_relevance():
+    p = photos.pick(COMMONS_REPLY, "Reserve Bank of India")
+    assert p["url"] == "https://upload.wikimedia.org/rbi.jpg" and p["author"] == "Jane Doe"
+    assert p["credit"] == "Jane Doe / CC BY-SA 4.0, via Wikimedia Commons" and p["width"] == 1200
+    assert photos.pick(COMMONS_REPLY, "Federal Reserve Washington") is None        # nothing about the subject
+    assert not photos.licence_ok("CC BY-NC 2.0") and not photos.licence_ok("CC BY-ND 4.0")
+    assert photos.licence_ok("CC0") and photos.licence_ok("Public domain") and photos.licence_ok("CC BY-SA 3.0")
+
+
+def test_journalist_panels_are_cleaned_and_sensitive_stories_get_no_photo(engine_env, monkeypatch):
+    full_cycle(engine_env["fetcher"])
+    sid = whatsapp_id()
+    pn = digest._panels({"key_facts": [{"label": "Rate", "value": "5%"}, {"label": "", "value": "x"}],
+                         "impact": [{"who": "Savers", "effect": "Lower returns", "direction": "bad"}],
+                         "actions": ["Ask your bank about fixed-deposit rates"], "photo_query": "null"})
+    assert len(pn["key_facts"]) == 1 and pn["impact"][0]["direction"] == "uncertain"
+    assert pn["actions"][0]["type"] == "follow" and pn["photo_query"] is None
+    called = []
+
+    async def fake_find(fetcher, q):
+        called.append(q)
+        return {"url": "u"}
+    monkeypatch.setattr(photos, "find", fake_find)
+    with db.get_engine().begin() as c:
+        c.execute(db.stories.update().where(db.stories.c.id == sid).values(
+            tags={"category": ["Crime & Justice"], "tone": "Negative"}))
+    assert run(digest.photo_for(engine_env["fetcher"], sid, "Delhi police headquarters")) is None and not called
+    with db.get_engine().begin() as c:
+        c.execute(db.stories.update().where(db.stories.c.id == sid).values(tags={"category": ["Technology"]}))
+    assert run(digest.photo_for(engine_env["fetcher"], sid, "WhatsApp")) == {"url": "u"}
+    assert service.get_story(sid)["hero_image"]["kind"] == "illustration"           # no photo stored yet

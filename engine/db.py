@@ -89,7 +89,8 @@ stories = Table(
     Column("digest_attempts", Integer, default=0),
     Column("digest_at", DateTime),
     Column("digest_version", Integer),               # digest.VERSION it was written with (None = 1)
-    Column("ready_at", DateTime),                    # when the readable digest was stored/changed (sync cursor)
+    Column("ready_at", DateTime),
+    Column("photo", JSON),                           # free-licensed photo (engine/photos.py) or null                    # when the readable digest was stored/changed (sync cursor)
     Column("created_at", DateTime, default=utcnow),
 )
 
@@ -182,7 +183,7 @@ LATER_COLUMNS = {"stories": {"cat_text": "TEXT", "region_text": "TEXT", "audienc
                              "is_roundup": "BOOLEAN DEFAULT FALSE", "search_text": "TEXT",
                              "digest": "JSON", "digest_status": "VARCHAR(16)", "digest_attempts": "INTEGER DEFAULT 0",
                              "digest_at": "TIMESTAMP", "digest_version": "INTEGER",
-                             "ready_at": "TIMESTAMP"}}
+                             "ready_at": "TIMESTAMP", "photo": "JSON"}}
 
 
 def bar(values) -> str:
