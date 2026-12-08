@@ -161,6 +161,18 @@ def _photo_json_null_to_sql_null() -> int:
         return c.execute(db.stories.update().where(cast(st.photo, Text) == "null").values(photo=None)).rowcount
 
 
+def _retry_photo_searches_blocked_today() -> int:
+    """Photo searches run before the Wikimedia API exception went live were refused by robots.txt and marked
+    'none found'; clear those markers so the photo step searches again."""
+    st = db.stories.c
+    with db.get_engine().begin() as c:
+        rows = c.execute(select(st.id, st.photo).where(st.photo.isnot(None), st.ready_at >= datetime(2026, 12, 8))).all()
+        ids = [r.id for r in rows if isinstance(r.photo, dict) and not r.photo.get("url")]
+        for i in range(0, len(ids), 500):
+            c.execute(db.stories.update().where(st.id.in_(ids[i:i + 500])).values(photo=None))
+    return len(ids)
+
+
 ONE_OFF_REQUEUES = {                                        # each runs once, on the first worker start that has it
     "2026-11-27-requeue-after-credits": _requeue_failed_tags,  # stories that failed while the AI had no credits
     "2026-12-01-requeue-tags": _requeue_failed_tags,           # tagging replies that broke before structured output
@@ -173,6 +185,7 @@ ONE_OFF_REQUEUES = {                                        # each runs once, on
     "2026-12-08-retry-copy-failures-3": _retry_todays_copy_failures,
     "2026-12-08-rewrite-72h-journalist": _rewrite_recent_in_journalist_voice,
     "2026-12-08-photo-null": _photo_json_null_to_sql_null,
+    "2026-12-08-photo-retry-blocked": _retry_photo_searches_blocked_today,
 }
 
 

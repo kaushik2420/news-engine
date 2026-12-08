@@ -630,4 +630,9 @@ def test_photo_step_searches_each_story_once(engine_env, fake_llm, monkeypatch):
     with db.get_engine().begin() as c:
         c.execute(db.stories.update().where(db.stories.c.id == sid).values(photo=None))
     assert worker._photo_json_null_to_sql_null() == 0
+    with db.get_engine().begin() as c:
+        c.execute(db.stories.update().where(db.stories.c.id == sid).values(
+            photo={"url": None, "searched": True}, ready_at=__import__("datetime").datetime(2026, 12, 8, 5)))
+    assert worker._retry_photo_searches_blocked_today() >= 1
+    assert service.get_story(sid)["photo"] is None
     assert digest._clip("Families with carried-over adoption credits", 40) == "Families with carried-over adoption"
