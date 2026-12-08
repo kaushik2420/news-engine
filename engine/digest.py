@@ -40,7 +40,7 @@ HOW YOU WORK
 - News judgement first. Before writing, decide what is genuinely new, who it affects, and the single most
   important fact. That fact leads. Never open with background, a date, "In a ...", or a scene-setter that delays
   the news.
-- Accuracy is non-negotiable. You report only what the material supports. No outside knowledge, no guessing, no
+- Accuracy is non-negotiable. You report only what the reporting in front of you supports. No outside knowledge, no guessing, no
   invented numbers, names, quotes or motives. If something is unconfirmed or disputed, you say so precisely
   ("police have not named the suspect", "the company did not say how many jobs").
 - Attribution is natural and specific: "the finance ministry said", "Reuters reported", "officials told Al
@@ -48,12 +48,12 @@ HOW YOU WORK
   where it matters; don't hang "according to" on every sentence. With several, say where they agree and differ.
 - Concrete beats abstract: people's names and roles, places, amounts, dates, counts. One telling detail is worth
   a paragraph of generalities.
-- Fairness: give each side's position as the material states it. No adjectives that pass judgement, no
+- Fairness: give each side's position as the reporting states it. No adjectives that pass judgement, no
   editorialising, no loaded words. Sensitive stories (deaths, crime, conflict, disaster): calm, factual,
   respectful, no graphic detail, never sensational.
-- Readers never see your sources, so never refer to them as "the material", "the article(s)", "the report(s)
-  provided" or "the information available". Say what is known and who said it; for gaps, say what has not been
-  disclosed ("police have not said how he died").
+- Readers never see what you were given, so never write about it: no "the material", "the article(s)", "the
+  report(s) provided", "the information available", "the details available". Name the outlet or official who
+  said something. For gaps, say what has not been disclosed ("police have not said how he died").
 - Your own words, always. Never reuse a source's sentences or distinctive phrases. At most one short direct
   quote (under 15 words) when the exact words matter, attributed to the speaker.
 
@@ -75,16 +75,16 @@ WORDS A JOURNALIST NEVER USES (they mark copy as machine-written): "in a signifi
 "paves the way", "comes as", "marks a", "a reminder that". No rhetorical questions. No lists of three for rhythm.
 No exclamation marks."""
 
-PROMPT = """MATERIAL: {n} article(s) about one news event, from {outlets}.
+PROMPT = """REPORTING IN FRONT OF YOU: {n} article(s) about one news event, from {outlets}. Use it; never mention it.
 {material}
 
 ASSIGNMENT: Write this story for our readers in {min_words}-{max_words} words, as you would file it to your
-editor. If the material is too thin for {min_words} words, write a shorter, tight story and set
+editor. If the reporting is too thin for {min_words} words, write a shorter, tight story and set
 "enough_material": false. Never pad.
 
 Then write the reader service box, in the same human voice:
 - why_it_matters: 2-3 sentences, spoken to the reader ("If you ...", "People who ..."), on who is affected and how:
-  money, work, health, travel, rights, community. Reason only from the material; if the effect on ordinary
+  money, work, health, travel, rights, community. Reason only from the reporting; if the effect on ordinary
   people is small or uncertain, say that honestly instead of inflating it.
 - what_you_can_do: 2-4 concrete, useful steps, each under 20 words, starting with a verb. Specific to this story,
   not generic advice. Safe: no financial, legal or medical instructions (suggest asking an adviser instead), no
@@ -112,7 +112,21 @@ MACHINE_TELLS = [
 
 # Meta phrases that leak the writing process into reader copy. One is enough for a rewrite.
 META_TELLS = ["the material", "the articles", "the article", "reports provided", "the information available",
-              "the information provided", "the source text", "the sources provided", "based on the provided"]
+              "the information provided", "the source text", "the sources provided", "based on the provided",
+              "the reporting in front", "the details available", "the reporting does not", "the reporting doesn't"]
+
+
+def _drop_meta_sentences(text: str) -> str:
+    """Last resort after the rewrite: remove any sentence that still talks about the sources."""
+    if not text:
+        return text
+    paras = []
+    for p in text.split("\n\n"):
+        sents = re.split(r"(?<=[.!?])\s+", p.strip())
+        kept = [s for s in sents if not _meta(s)]
+        if kept:
+            paras.append(" ".join(kept))
+    return "\n\n".join(paras)
 
 
 def _meta(text: str) -> list[str]:
@@ -251,15 +265,30 @@ def _takeaways(raw: dict) -> dict:
             "what_you_can_do": [str(s).strip()[:200] for s in steps if str(s).strip()][:4]}
 
 
-def _copied(body: str, arts: list[dict]) -> bool:
-    """Guard: reject a digest that reproduces any 15-word run (one quote under 15 words is allowed) from the source text."""
-    def grams(t):
-        w = re.findall(r"\w+", t.lower())
-        return {" ".join(w[i:i + 15]) for i in range(max(0, len(w) - 14))}
+def _copied_runs(body: str, arts: list[dict]) -> list[str]:
+    """Runs of 15+ words the draft shares word for word with the source text (merged, longest first)."""
+    w = re.findall(r"\w+", (body or "").lower())
     src = set()
     for a in arts:
-        src |= grams(a["text"])
-    return bool(grams(body) & src)
+        sw = re.findall(r"\w+", (a["text"] or "").lower())
+        src |= {" ".join(sw[i:i + 15]) for i in range(max(0, len(sw) - 14))}
+    hits = [i for i in range(max(0, len(w) - 14)) if " ".join(w[i:i + 15]) in src]
+    runs, start, prev = [], None, None
+    for i in hits:
+        if start is None:
+            start = i
+        elif i != prev + 1:
+            runs.append(" ".join(w[start:prev + 15]))
+            start = i
+        prev = i
+    if start is not None:
+        runs.append(" ".join(w[start:prev + 15]))
+    return sorted(runs, key=len, reverse=True)
+
+
+def _copied(body: str, arts: list[dict]) -> bool:
+    """Guard: reject a digest that reproduces any 15-word run (one quote under 15 words is allowed) from the source text."""
+    return bool(_copied_runs(body, arts))
 
 
 CLAIMABLE = (None, "pending", "stale")      # failed/skipped stay as they are unless an admin forces a rewrite
@@ -311,7 +340,7 @@ async def _write(fetcher: Fetcher, story_id: str) -> dict:
     # One editor's note at most for length or voice (each extra draft is another AI call).
     notes = []
     if dg["enough_material"] and kind == "full_text" and dg["word_count"] < cfg.digest_min_words * 0.8:
-        notes.append(f"it has only {dg['word_count']} words, and the material supports {cfg.digest_min_words}+")
+        notes.append(f"it has only {dg['word_count']} words, and the reporting supports {cfg.digest_min_words}+")
     copy = " ".join([dg["body"], dg.get("card_title") or "", dg.get("dek") or "", dg.get("why_it_matters") or "",
                      " ".join(dg.get("what_you_can_do") or [])])
     tells = _tells(copy)
@@ -323,11 +352,21 @@ async def _write(fetcher: Fetcher, story_id: str) -> dict:
                      + " and say instead what is known, what has not been disclosed, and who said it")
     if notes:
         dg = await draft("\n\nEDITOR'S NOTE on your first draft: " + "; ".join(notes) + ". File a new version.")
+    for _ in range(2):                                  # at most two targeted rewrites for copied wording
+        runs = _copied_runs(dg["body"], arts)
+        if not runs:
+            break
+        shown = "; ".join(f'"{r}"' for r in runs[:4])
+        dg = await draft("\n\nYOUR DRAFT:\n" + dg["body"] + "\n\nEDITOR'S NOTE: these passages in your draft match the "
+                         "source word for word: " + shown + ". File the story again with those sentences rewritten "
+                         "completely in your own words (new structure, not a few swapped words). Keep every fact and "
+                         "keep the rest of your draft as it is.")
     if _copied(dg["body"], arts):
-        dg = await draft("\n\nEDITOR'S NOTE: your draft repeated source sentences word for word. Rewrite every "
-                         "sentence in your own words.")
-        if _copied(dg["body"], arts):
-            return _store(story_id, None, "failed", "draft kept copying source text")
+        return _store(story_id, None, "failed", "draft kept copying source text")
+    for f in ("body", "why_it_matters", "dek"):
+        if _meta(dg.get(f) or ""):
+            dg[f] = _drop_meta_sentences(dg[f])
+    dg["word_count"] = _words(dg["body"])
     if not dg["body"]:
         return _store(story_id, None, "failed", "empty draft")
     dg.update(material=kind, model=cfg.digest_model, generated_at=db.iso(db.utcnow()))

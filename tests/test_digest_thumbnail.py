@@ -460,3 +460,31 @@ def test_journalist_copy_never_talks_about_its_sources_and_has_no_subheads(engin
     assert len(calls) == 2 and '"the material"' in calls[1]
     body = service.get_digest(sid)["digest"]["body"]
     assert "Rollout begins in India" not in body and "material" not in body
+
+
+def test_copied_runs_are_named_and_meta_sentences_dropped():
+    src = [{"text": "The minister said the new rules on electric scooters would come into force across all cities from January next year"}]
+    body = ("Officials confirmed it. The minister said the new rules on electric scooters would come into force across "
+            "all cities from January next year, and fines will rise.")
+    runs = digest._copied_runs(body, src)
+    assert len(runs) == 1 and runs[0].startswith("the minister said") and digest._copied(body, src)
+    assert digest._copied_runs("Scooter rules change in January, the minister said.", src) == []
+    text = "Police named him. The material does not say why.\n\nThe case continues."
+    assert digest._drop_meta_sentences(text) == "Police named him.\n\nThe case continues."
+
+
+def test_one_offs_retry_copy_failures_and_clean_stored_meta(engine_env, fake_llm):
+    from datetime import datetime
+    from engine import worker
+    full_cycle(engine_env["fetcher"])
+    ids = [s["id"] for s in service.list_stories(since_hours=72, limit=3)["items"]]
+    with db.get_engine().begin() as c:
+        c.execute(db.stories.update().where(db.stories.c.id == ids[0]).values(
+            digest_status="failed", digest_at=datetime(2026, 12, 8, 3), digest={"error": "draft kept copying source text"}))
+        c.execute(db.stories.update().where(db.stories.c.id == ids[1]).values(
+            digest_status="done", digest_version=3,
+            digest={"body": "Police named him. The material does not say why.", "version": 3}))
+    assert worker._retry_todays_copy_failures() == 1
+    assert worker._clean_meta_in_stored_digests() == 1
+    assert service.get_story(ids[0])["digest_status"] == "not_ready"
+    assert service.get_digest(ids[1])["digest"]["body"] == "Police named him."

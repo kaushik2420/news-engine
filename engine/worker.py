@@ -109,11 +109,43 @@ def release_unfinished_digests() -> int:
         return c.execute(db.stories.update().where(st.digest_status == "working").values(digest_status="pending")).rowcount
 
 
+def _retry_todays_copy_failures() -> int:
+    """Journalist drafts that failed the copy guard before rewrites named the copied passages get another go."""
+    st = db.stories.c
+    with db.get_engine().begin() as c:
+        return c.execute(db.stories.update().where(
+            st.digest_status == "failed", st.digest_at >= datetime(2026, 12, 8),
+            st.digest["error"].as_string() == "draft kept copying source text").values(
+            digest_status=None, digest_attempts=0, digest=None)).rowcount
+
+
+def _clean_meta_in_stored_digests() -> int:
+    """Remove sentences that mention 'the material' from journalist digests already stored (no AI call)."""
+    st = db.stories.c
+    n = 0
+    with db.get_engine().begin() as c:
+        rows = c.execute(select(st.id, st.digest).where(st.digest_version >= 3)).all()
+        for r in rows:
+            dg = digest.digest_json(r.digest) or {}
+            changed = False
+            for f in ("body", "why_it_matters", "dek"):
+                if dg.get(f) and digest._meta(dg[f]):
+                    dg[f] = digest._drop_meta_sentences(dg[f])
+                    changed = True
+            if changed:
+                dg["word_count"] = digest._words(dg.get("body") or "")
+                c.execute(db.stories.update().where(st.id == r.id).values(digest=dg, ready_at=db.utcnow()))
+                n += 1
+    return n
+
+
 ONE_OFF_REQUEUES = {                                        # each runs once, on the first worker start that has it
     "2026-11-27-requeue-after-credits": _requeue_failed_tags,  # stories that failed while the AI had no credits
     "2026-12-01-requeue-tags": _requeue_failed_tags,           # tagging replies that broke before structured output
     "2026-12-01-requeue-digests": _requeue_stuck_digests,
     "2026-12-01-keep-stale-digests": _keep_stale_digests,
+    "2026-12-08-retry-copy-failures": _retry_todays_copy_failures,
+    "2026-12-08-clean-meta": _clean_meta_in_stored_digests,
 }
 
 
