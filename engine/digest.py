@@ -54,6 +54,9 @@ HOW YOU WORK
 - Readers never see what you were given, so never write about it: no "the material", "the article(s)", "the
   report(s) provided", "the information available", "the details available". Name the outlet or official who
   said something. For gaps, say what has not been disclosed ("police have not said how he died").
+- Write from your notes, not from the page. Read the reporting, decide your story, then write it fresh in your
+  own order and sentence shapes. Don't follow a source's paragraph order or rework its sentences one by one;
+  names, titles, figures and places stay exact, everything around them is yours.
 - Your own words, always. Never reuse a source's sentences or distinctive phrases. At most one short direct
   quote (under 15 words) when the exact words matter, attributed to the speaker.
 
@@ -352,20 +355,28 @@ async def _write(fetcher: Fetcher, story_id: str) -> dict:
                      + " and say instead what is known, what has not been disclosed, and who said it")
     if notes:
         dg = await draft("\n\nEDITOR'S NOTE on your first draft: " + "; ".join(notes) + ". File a new version.")
-    for _ in range(2):                                  # at most two targeted rewrites for copied wording
+    for attempt in range(2):                            # at most two rewrites for copied wording
         runs = _copied_runs(dg["body"], arts)
         if not runs:
             break
         shown = "; ".join(f'"{r}"' for r in runs[:4])
-        dg = await draft("\n\nYOUR DRAFT:\n" + dg["body"] + "\n\nEDITOR'S NOTE: these passages in your draft match the "
-                         "source word for word: " + shown + ". File the story again with those sentences rewritten "
-                         "completely in your own words (new structure, not a few swapped words). Keep every fact and "
-                         "keep the rest of your draft as it is.")
-    if _copied(dg["body"], arts):
+        if attempt == 0:                                # first: fix the named passages in the draft
+            dg = await draft("\n\nYOUR DRAFT:\n" + dg["body"] + "\n\nEDITOR'S NOTE: these passages in your draft "
+                             "match the source word for word: " + shown + ". File it again with those sentences "
+                             "rewritten completely (new structure, not a few swapped words). Keep every fact.")
+        else:                                           # then: a fresh telling, in a different order
+            dg = await draft("\n\nEDITOR'S NOTE: your earlier versions kept the source's wording, e.g. " + shown
+                             + ". Put the reporting aside and tell the story fresh from your notes: a different "
+                             "opening, a different order, your own sentence shapes. Names, figures and places stay "
+                             "exact; nothing else may follow the source's phrasing.")
+    runs = _copied_runs(dg["body"], arts)
+    if runs:                                            # the copied text goes to the log only, never to API output
+        log.info("digest %s kept copying (%d runs), longest %d words", story_id, len(runs), len(runs[0].split()))
         return _store(story_id, None, "failed", "draft kept copying source text")
     for f in ("body", "why_it_matters", "dek"):
         if _meta(dg.get(f) or ""):
             dg[f] = _drop_meta_sentences(dg[f])
+    dg["key_points"] = [k for k in dg.get("key_points") or [] if not _meta(k)]
     dg["word_count"] = _words(dg["body"])
     if not dg["body"]:
         return _store(story_id, None, "failed", "empty draft")

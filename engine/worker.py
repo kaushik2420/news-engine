@@ -115,7 +115,7 @@ def _retry_todays_copy_failures() -> int:
     with db.get_engine().begin() as c:
         return c.execute(db.stories.update().where(
             st.digest_status == "failed", st.digest_at >= datetime(2026, 12, 8),
-            st.digest["error"].as_string() == "draft kept copying source text").values(
+            st.digest["error"].as_string().like("draft kept copying source text%")).values(
             digest_status=None, digest_attempts=0, digest=None)).rowcount
 
 
@@ -128,6 +128,9 @@ def _clean_meta_in_stored_digests() -> int:
         for r in rows:
             dg = digest.digest_json(r.digest) or {}
             changed = False
+            if any(digest._meta(k) for k in dg.get("key_points") or []):
+                dg["key_points"] = [k for k in dg["key_points"] if not digest._meta(k)]
+                changed = True
             for f in ("body", "why_it_matters", "dek"):
                 if dg.get(f) and digest._meta(dg[f]):
                     dg[f] = digest._drop_meta_sentences(dg[f])
@@ -146,6 +149,8 @@ ONE_OFF_REQUEUES = {                                        # each runs once, on
     "2026-12-01-keep-stale-digests": _keep_stale_digests,
     "2026-12-08-retry-copy-failures": _retry_todays_copy_failures,
     "2026-12-08-clean-meta": _clean_meta_in_stored_digests,
+    "2026-12-08-retry-copy-failures-2": _retry_todays_copy_failures,
+    "2026-12-08-clean-meta-2": _clean_meta_in_stored_digests,
 }
 
 
