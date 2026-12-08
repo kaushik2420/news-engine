@@ -39,6 +39,9 @@ class Settings:
     # Each story's digest is written ONCE. Set to 1 to rewrite it when another outlet joins the story (costs more).
     digest_refresh_on_new_outlet: bool = field(default_factory=lambda: os.getenv("DIGEST_REFRESH_ON_NEW_OUTLET", "0") == "1")
     digest_window_hours: int = field(default_factory=lambda: _int("DIGEST_WINDOW_HOURS", 48))
+    # Optional catch-up: also digest stories updated since this UTC time (e.g. "2026-12-03T18:30:00"), after the
+    # fresh ones. For gaps such as an AI outage; remove the variable once the catch-up is done.
+    digest_backfill_from: str = field(default_factory=lambda: os.getenv("DIGEST_BACKFILL_FROM", ""))
     public_base_url: str = field(default_factory=lambda: os.getenv("PUBLIC_BASE_URL", "").rstrip("/"))
 
     # crawling behaviour

@@ -292,7 +292,7 @@ def test_digest_carries_the_so_what(engine_env, fake_llm):
     sid = whatsapp_id()
     run(digest.generate(engine_env["fetcher"], sid))
     dg = service.get_digest(sid)["digest"]
-    assert dg["why_it_matters"].startswith("People") and len(dg["what_you_can_do"]) == 2 and dg["version"] == 2
+    assert dg["why_it_matters"].startswith("People") and len(dg["what_you_can_do"]) == 2 and dg["version"] == digest.VERSION
 
 
 def test_old_digests_get_takeaways_once_queue_is_empty(engine_env, fake_llm, monkeypatch):
@@ -385,3 +385,53 @@ def test_has_digest_and_sync_give_the_app_only_written_stories(engine_env, fake_
         assert c.get("/v1/sync?cursor=nope", headers=R).status_code == 400
         assert c.get("/v1/stories?has_digest=true", headers=R).json()["total"] == 3
     assert worker.release_unfinished_digests() == 0
+
+
+def test_backfill_reaches_older_stories_after_fresh_ones(engine_env, fake_llm, monkeypatch):
+    from datetime import timedelta
+    from engine import settings
+    full_cycle(engine_env["fetcher"])
+    now = db.utcnow()
+    with db.get_engine().begin() as c:
+        c.execute(db.stories.update().values(digest=None, digest_status=None, digest_attempts=0))
+        ids = [r.id for r in c.execute(select(db.stories.c.id)).all()]
+    old = whatsapp_id()                                   # a normal, tagged story (ids[0] could be a roundup)
+    fresh = [i for i in ids if i != old]
+    with db.get_engine().begin() as c:
+        c.execute(db.stories.update().where(db.stories.c.id == old).values(updated_at=now - timedelta(days=4)))
+    eligible = lambda: [r.id for r in db.get_engine().connect().execute(digest.eligible_query(now)).all()]
+    assert old not in eligible()
+    monkeypatch.setattr(settings.settings, "digest_backfill_from", db.iso(now - timedelta(days=5)))
+    got = eligible()
+    assert got[-1] == old and set(got[:-1]) <= set(fresh)                    # catch-up comes after fresh news
+    monkeypatch.setattr(settings.settings, "digest_backfill_from", "not a date")
+    assert old not in eligible()
+
+
+def test_journalist_writes_with_a_newsroom_brief_and_fixes_machine_voice(engine_env, monkeypatch):
+    full_cycle(engine_env["fetcher"])
+    sid = whatsapp_id()
+    with db.get_engine().begin() as c:
+        c.execute(db.stories.update().where(db.stories.c.id == sid).values(digest=None, digest_status=None))
+    monkeypatch.setattr(llm, "available", lambda: True)
+    monkeypatch.setenv("BRAND_NAME", "Sowhat")
+    calls = []
+    robotic = ("In a significant development, WhatsApp has launched scheduling. This underscores a pivotal shift "
+               "amid a crowded messaging landscape. ")
+    human = "WhatsApp users can now schedule messages up to 14 days ahead, the company said on Tuesday. "
+
+    def fake(prompt, model, max_tokens=1500, system=None):
+        calls.append((prompt, system))
+        body = (robotic if len(calls) == 1 else human) * 30
+        return {"card_title": "WhatsApp lets users schedule messages two weeks ahead", "dek": "A new feature.",
+                "body": body, "key_points": ["Scheduling"], "why_it_matters": "If you message across time zones, "
+                "you can plan ahead.", "what_you_can_do": ["Update WhatsApp"], "enough_material": True}
+    monkeypatch.setattr(llm, "complete_json", fake)
+    out = run(digest.generate(engine_env["fetcher"], sid))
+    assert out["status"] == "done" and len(calls) == 2
+    assert "senior news journalist" in calls[0][1] and "Sowhat" in calls[0][1]          # newsroom persona
+    assert "EDITOR'S NOTE" in calls[1][0] and "pivotal" in calls[1][0]                    # told what to fix
+    dg = service.get_digest(sid)["digest"]
+    assert not digest._tells(dg["body"]) and dg["version"] == 3
+    assert digest._tells("Amid rising costs, this underscores the point.") == ["amid", "underscore"]
+    assert digest._tells("He sat in the pyramid's shadow.") == []                         # whole words only

@@ -12,12 +12,13 @@ A digest is regenerated when more outlets join the story ("stale").
 from __future__ import annotations
 
 import asyncio
+import os
 import json
 import logging
 import re
 from datetime import timedelta
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, func, or_, select
 
 from . import db, llm
 from . import settings as S
@@ -25,46 +26,91 @@ from .extract import extract
 from .fetch import Fetcher
 
 log = logging.getLogger("engine.digest")
-VERSION = 2                     # 2: adds why_it_matters + what_you_can_do (the "so what" for readers)
+VERSION = 3                     # 2: adds why_it_matters + what_you_can_do; 3: written by the AI journalist
+TAKEAWAYS_VERSION = 2           # digests older than this lack the "so what" fields and get them added
 MAX_TOKENS = 4000
 MAX_ARTICLES = 4
 PER_ARTICLE_CHARS = 4000
 
-PROMPT = """You write news digests for a social-content app. Readers will read your digest INSTEAD of opening
-the articles, so it must be accurate, complete on the essentials, and entirely in your own words.
+JOURNALIST = """You are a senior news journalist and editor, with years on a wire desk and at a quality daily.
+You write for {brand}, an app whose readers read your story INSTEAD of the original articles and want to know
+what the news means for them. You write the way the best reporters write: clear, exact, human, and fair.
 
-MATERIAL: {n} article(s) about one news event, from {outlets}.
+HOW YOU WORK
+- News judgement first. Before writing, decide what is genuinely new, who it affects, and the single most
+  important fact. That fact leads. Never open with background, a date, "In a ...", or a scene-setter that delays
+  the news.
+- Accuracy is non-negotiable. You report only what the material supports. No outside knowledge, no guessing, no
+  invented numbers, names, quotes or motives. If something is unconfirmed or disputed, you say so precisely
+  ("police have not named the suspect", "the company did not say how many jobs").
+- Attribution is natural and specific: "the finance ministry said", "Reuters reported", "officials told Al
+  Jazeera". Attribute claims, figures and allegations, not established facts. With one outlet, name it once
+  where it matters; don't hang "according to" on every sentence. With several, say where they agree and differ.
+- Concrete beats abstract: people's names and roles, places, amounts, dates, counts. One telling detail is worth
+  a paragraph of generalities.
+- Fairness: give each side's position as the material states it. No adjectives that pass judgement, no
+  editorialising, no loaded words. Sensitive stories (deaths, crime, conflict, disaster): calm, factual,
+  respectful, no graphic detail, never sensational.
+- Your own words, always. Never reuse a source's sentences or distinctive phrases. At most one short direct
+  quote (under 15 words) when the exact words matter, attributed to the speaker.
+
+HOW YOU WRITE
+- Lede: one sentence, ideally under 30 words, that tells the reader what happened. Subject, strong verb, the news.
+- Second paragraph (the "nut graf"): why this matters and the key numbers.
+- Then the supporting detail, reaction and context in order of importance; end with what happens next, or a
+  closing fact that matters. Never end with a summary, a moral, or a reflection.
+- Short paragraphs (1-3 sentences). Active voice. Vary sentence length. Plain words a smart 16-year-old knows;
+  explain any jargon in passing.
+- Dates as "on 26 November" or the weekday if it's within the week. Numbers: figures for 10 and above; currencies
+  with symbols; round sensibly.
+- British/Indian English spelling is fine; be consistent.
+
+WORDS A JOURNALIST NEVER USES (they mark copy as machine-written): "in a significant development", "amid",
+"underscores", "highlights the importance", "it is worth noting", "notably", "furthermore", "moreover",
+"in conclusion", "overall", "landscape", "realm", "delve", "pivotal", "crucial", "robust", "navigate",
+"a testament to", "sparking", "sent shockwaves", "game-changer", "in today's fast-paced world", "shed light",
+"paves the way", "comes as", "marks a", "a reminder that". No rhetorical questions. No lists of three for rhythm.
+No exclamation marks."""
+
+PROMPT = """MATERIAL: {n} article(s) about one news event, from {outlets}.
 {material}
 
-WRITE a digest of {min_words}-{max_words} words.
-Rules:
-- Use ONLY facts stated in the material. No outside knowledge, no speculation, no invented numbers or quotes.
-- Synthesise across outlets. Attribute claims ("according to Al Jazeera", "Euronews reported"), and note
-  where outlets differ.
-- Your own sentences only. Never copy a sentence or distinctive phrase. At most ONE direct quote, under
-  15 words, attributed to the speaker.
-- Neutral, plain English. Absolute dates (e.g. "on 26 November"), not "yesterday".
-- Structure: an opening paragraph with the core news; then context, reactions and numbers; then what
-  happens next if the material says. 3-6 short paragraphs. No headings, no bullet points in "body".
-- If the material is too thin for {min_words} words, write less and set "enough_material": false. Never pad.
-- Sensitive stories (deaths, crime, conflict): factual and respectful, no graphic detail.
+ASSIGNMENT: Write this story for our readers in {min_words}-{max_words} words, as you would file it to your
+editor. If the material is too thin for {min_words} words, write a shorter, tight story and set
+"enough_material": false. Never pad.
 
-ALSO WRITE the "so what" for an ordinary reader (this app helps people see what news means for them and act on it):
-- why_it_matters: 2-3 plain sentences on who is affected and how (their money, work, health, travel, rights,
-  community). Reason only from the material; if the effect is uncertain, say so. No new facts or numbers.
-- what_you_can_do: 2-4 short, concrete, useful steps a reader could take (check, prepare, follow, discuss, share,
-  learn). Practical and safe. No financial, legal or medical instructions (say "talk to an adviser" instead),
-  no political persuasion, nothing that exploits a tragedy. For distant or purely informational news, sensible
-  steps are fine (follow updates, understand the context, support verified relief efforts).
+Then write the reader service box, in the same human voice:
+- why_it_matters: 2-3 sentences, spoken to the reader ("If you ...", "People who ..."), on who is affected and how:
+  money, work, health, travel, rights, community. Reason only from the material; if the effect on ordinary
+  people is small or uncertain, say that honestly instead of inflating it.
+- what_you_can_do: 2-4 concrete, useful steps, each under 20 words, starting with a verb. Specific to this story,
+  not generic advice. Safe: no financial, legal or medical instructions (suggest asking an adviser instead), no
+  political persuasion, nothing that exploits a tragedy. For distant news, sensible steps are fine (follow a
+  named official update, check a specific service, support verified relief efforts).
 
 Return these fields (through the respond tool):
-{{"card_title": "max 70 characters, punchy, accurate, no clickbait",
-  "dek": "one sentence, max 30 words, what happened and why it matters",
-  "body": "the digest as plain paragraphs separated by blank lines",
-  "key_points": ["3 to 5 short factual bullets"],
-  "why_it_matters": "2-3 sentences: what this means for ordinary people",
-  "what_you_can_do": ["2 to 4 short practical steps, each under 20 words"],
+{{"card_title": "a newsroom headline: specific subject + strong verb, sentence case, max 70 characters, no clickbait, no colon tricks",
+  "dek": "one sentence, max 30 words, adds what the headline doesn't: the key number, the consequence or the next step",
+  "body": "the story as plain paragraphs separated by blank lines (no headings, no bullets)",
+  "key_points": ["3 to 5 short factual bullets a reader could skim"],
+  "why_it_matters": "2-3 sentences to the reader",
+  "what_you_can_do": ["2 to 4 short steps, each starting with a verb"],
   "enough_material": true}}"""
+
+# Phrases that make copy read as machine-written. Two or more in a draft earn one rewrite.
+MACHINE_TELLS = [
+    "in a significant development", "amid", "underscore", "highlights the importance", "it is worth noting",
+    "notably", "furthermore", "moreover", "in conclusion", "overall,", "landscape", "realm", "delve", "pivotal",
+    "crucial", "robust", "navigat", "a testament to", "sparking", "sent shockwaves", "game-changer", "game changer",
+    "fast-paced", "shed light", "paves the way", "paving the way", "comes as", "marks a", "a reminder that",
+    "in today's", "it remains to be seen", "only time will tell", "a stark reminder",
+]
+
+
+def _tells(text: str) -> list[str]:
+    low = (text or "").lower()
+    return [t for t in MACHINE_TELLS if re.search(r"\b" + re.escape(t), low)]
+
 
 TAKEAWAYS_PROMPT = """This app helps people see what a news story means for them and act on it. Below is a digest
 of one story (already written from the reporting). Using ONLY what it says:
@@ -84,15 +130,32 @@ def _words(text: str) -> int:
     return len(re.findall(r"\b\w[\w'’-]*\b", text or ""))
 
 
+def _backfill_from():
+    raw = S.settings.digest_backfill_from.strip()
+    if not raw:
+        return None
+    try:
+        return db.parse_iso(raw)
+    except ValueError:
+        log.warning("DIGEST_BACKFILL_FROM=%r is not an ISO time; ignored", raw)
+        return None
+
+
 def eligible_query(now):
-    """Stories the background loop should digest, best first."""
+    """Stories the background loop should digest: fresh ones (last DIGEST_WINDOW_HOURS) best first, then any
+    catch-up stories since DIGEST_BACKFILL_FROM, newest first."""
     st = db.stories.c
+    fresh_from = now - timedelta(hours=S.settings.digest_window_hours)
+    back = _backfill_from()
+    start = min(fresh_from, back) if back else fresh_from
     return (select(st.id).where(
         or_(st.digest_status.is_(None), st.digest_status.in_(["pending", "stale"])),
         st.digest_attempts < 3, st.tag_status != "pending",      # rule tags are enough to write a digest
         or_(st.is_roundup.is_(None), st.is_roundup.is_(False)),
-        st.updated_at >= now - timedelta(hours=S.settings.digest_window_hours))
-        .order_by(st.source_count.desc(), st.postability.desc(), st.updated_at.desc()))
+        st.updated_at >= start)
+        .order_by(case((st.updated_at >= fresh_from, 0), else_=1),             # fresh news never waits
+                  case((st.updated_at >= fresh_from, st.source_count), else_=0).desc(),
+                  st.postability.desc(), st.updated_at.desc()))
 
 
 def made_last_hour() -> int:
@@ -129,6 +192,10 @@ async def _material(fetcher: Fetcher, story_id: str) -> tuple[list[dict], str]:
                     "text": (body or r.summary or "")[:PER_ARTICLE_CHARS], "full": len(body) >= 600})
     kind = "full_text" if any(a["full"] for a in out) else "excerpts_only"
     return out, kind
+
+
+def _system() -> str:
+    return JOURNALIST.format(brand=os.getenv("BRAND_NAME", "").strip() or "a news app")
 
 
 def _prompt(arts: list[dict]) -> str:
@@ -214,19 +281,25 @@ async def _write(fetcher: Fetcher, story_id: str) -> dict:
     arts, kind = await _material(fetcher, story_id)
     if not arts or not any(a["text"] for a in arts):
         return _store(story_id, None, "skipped", "no article text available")
-    prompt = _prompt(arts)
-    raw = await asyncio.to_thread(llm.complete_json, prompt, S.settings.digest_model, MAX_TOKENS)
-    dg = _validate(raw, arts)
-    cfg = S.settings
+    prompt, system, cfg = _prompt(arts), _system(), S.settings
+
+    async def draft(note: str = "") -> dict:
+        raw = await asyncio.to_thread(llm.complete_json, prompt + note, cfg.digest_model, MAX_TOKENS, system)
+        return _validate(raw, arts)
+
+    dg = await draft()
+    # One editor's note at most for length or voice (each extra draft is another AI call).
+    notes = []
     if dg["enough_material"] and kind == "full_text" and dg["word_count"] < cfg.digest_min_words * 0.8:
-        raw = await asyncio.to_thread(llm.complete_json, prompt + f"\n\nYour previous draft had only "
-                                      f"{dg['word_count']} words. The material supports {cfg.digest_min_words}+.",
-                                      cfg.digest_model, MAX_TOKENS)
-        dg = _validate(raw, arts)
+        notes.append(f"it has only {dg['word_count']} words, and the material supports {cfg.digest_min_words}+")
+    tells = _tells(" ".join([dg["body"], dg.get("card_title") or "", dg.get("dek") or ""]))
+    if len(tells) >= 2:
+        notes.append("it reads machine-written; cut these phrases and say it plainly: " + ", ".join(tells))
+    if notes:
+        dg = await draft("\n\nEDITOR'S NOTE on your first draft: " + "; ".join(notes) + ". File a new version.")
     if _copied(dg["body"], arts):
-        raw = await asyncio.to_thread(llm.complete_json, prompt + "\n\nYour previous draft repeated source sentences "
-                                      "word for word. Rewrite every sentence in your own words.", cfg.digest_model, MAX_TOKENS)
-        dg = _validate(raw, arts)
+        dg = await draft("\n\nEDITOR'S NOTE: your draft repeated source sentences word for word. Rewrite every "
+                         "sentence in your own words.")
         if _copied(dg["body"], arts):
             return _store(story_id, None, "failed", "draft kept copying source text")
     if not dg["body"]:
@@ -287,21 +360,21 @@ async def add_takeaways(story_id: str) -> bool:
     if not dg or not dg.get("body"):
         return False
     raw = await asyncio.to_thread(llm.complete_json, TAKEAWAYS_PROMPT.format(
-        title=dg.get("card_title") or r.headline, body=dg["body"]), S.settings.digest_model, 1500)
+        title=dg.get("card_title") or r.headline, body=dg["body"]), S.settings.digest_model, 1500, _system())
     tk = _takeaways(raw)
     if not tk["why_it_matters"]:
         return False
-    dg = {**dg, **tk, "version": VERSION}
+    dg = {**dg, **tk, "version": max(int(dg.get("version") or 1), TAKEAWAYS_VERSION)}
     with db.get_engine().begin() as c:
         c.execute(db.stories.update().where(db.stories.c.id == story_id).values(
-            digest=dg, digest_version=VERSION, ready_at=db.utcnow()))
+            digest=dg, digest_version=dg["version"], ready_at=db.utcnow()))
     return True
 
 
 def upgrade_query(now):
     st = db.stories.c
     return (select(st.id).where(st.digest_status.in_(["done", "stale"]),
-                                or_(st.digest_version.is_(None), st.digest_version < VERSION),
+                                or_(st.digest_version.is_(None), st.digest_version < TAKEAWAYS_VERSION),
                                 st.updated_at >= now - timedelta(hours=S.settings.digest_window_hours))
             .order_by(st.source_count.desc(), st.updated_at.desc()))
 

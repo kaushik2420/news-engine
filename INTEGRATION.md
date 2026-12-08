@@ -157,6 +157,12 @@ words from the full text of every outlet covering it, with each claim attributed
   So the app should READ them, not wait for them: use `include_digest=true` on lists/feeds, or
   `GET /v1/stories/{id}/digest?generate=false` (MCP: `get_story_digest(generate=false)`). Leave generate on
   only as a fallback for an older story. Needs `ANTHROPIC_API_KEY` on the worker.
+- **Written by an AI journalist** (digest version 3): a senior-reporter brief (news-first lede, nut graf,
+  natural attribution, concrete detail, no machine phrasing) plus an editor's check that sends a draft back
+  once if it reads machine-written. `card_title` is a newsroom headline, `dek` adds what the headline doesn't.
+  Earlier digests keep their wording (each story is written once).
+- **Catch-up after an outage:** set `DIGEST_BACKFILL_FROM` (UTC, e.g. `2026-12-03T18:30:00`) on the worker to
+  also write digests for older stories, after the fresh ones. Remove it when done.
 - **The "so what" for the reader** (digest version 2): `digest.why_it_matters` (2-3 sentences on who is
   affected and how) and `digest.what_you_can_do` (2-4 short practical steps). Show them under the body,
   e.g. "What this means for you" and "What you can do". Digests written before this get the two fields
