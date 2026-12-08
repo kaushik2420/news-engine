@@ -90,7 +90,7 @@ stories = Table(
     Column("digest_at", DateTime),
     Column("digest_version", Integer),               # digest.VERSION it was written with (None = 1)
     Column("ready_at", DateTime),
-    Column("photo", JSON),                           # free-licensed photo (engine/photos.py) or null                    # when the readable digest was stored/changed (sync cursor)
+    Column("photo", JSON(none_as_null=True)),        # free-licensed photo, {"url": null, ...} if none found, or NULL                    # when the readable digest was stored/changed (sync cursor)
     Column("created_at", DateTime, default=utcnow),
 )
 

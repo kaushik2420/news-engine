@@ -153,6 +153,14 @@ def _rewrite_recent_in_journalist_voice() -> int:
             st.updated_at >= db.utcnow() - timedelta(hours=72)).values(digest_status="stale")).rowcount
 
 
+def _photo_json_null_to_sql_null() -> int:
+    """Photos stored as JSON null before the column used SQL NULL: reset so the photo step searches them."""
+    from sqlalchemy import Text, cast
+    st = db.stories.c
+    with db.get_engine().begin() as c:
+        return c.execute(db.stories.update().where(cast(st.photo, Text) == "null").values(photo=None)).rowcount
+
+
 ONE_OFF_REQUEUES = {                                        # each runs once, on the first worker start that has it
     "2026-11-27-requeue-after-credits": _requeue_failed_tags,  # stories that failed while the AI had no credits
     "2026-12-01-requeue-tags": _requeue_failed_tags,           # tagging replies that broke before structured output
@@ -164,6 +172,7 @@ ONE_OFF_REQUEUES = {                                        # each runs once, on
     "2026-12-08-clean-meta-2": _clean_meta_in_stored_digests,
     "2026-12-08-retry-copy-failures-3": _retry_todays_copy_failures,
     "2026-12-08-rewrite-72h-journalist": _rewrite_recent_in_journalist_voice,
+    "2026-12-08-photo-null": _photo_json_null_to_sql_null,
 }
 
 
@@ -337,6 +346,9 @@ class Worker:
             record_run("tag", started, res)
         return bool(done)
 
+    async def _photos(self) -> bool:
+        return bool(await digest.photos_pending(self.fetcher))
+
     async def _digest(self) -> bool:
         started = db.utcnow()
         res = await digest.digest_pending(self.fetcher)
@@ -381,6 +393,7 @@ class Worker:
             self._source_loop(),
             self._guard("enrich", self._enrich, idle=tick, busy=1),
             self._guard("tag", self._tag, idle=tick, busy=1),
+            self._guard("photos", self._photos, idle=60, busy=5),
             self._guard("digest", self._digest, idle=60, busy=2),
             self._guard("webhooks", self._webhooks, idle=10, busy=1),
             self._guard("retention", self._retention, idle=600),

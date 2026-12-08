@@ -11,7 +11,9 @@ Claude integrate via INTEGRATION.md, which is a contract: keep it accurate when 
   engine-written; `excerpt` is capped at 240 chars. Digests must stay grounded (material only), attributed,
   multi-source where possible, and pass the 15-word copy guard in `engine/digest.py`.
 - Thumbnails are drawn by `engine/thumbnail.py` from story data only; never composite publisher photos into them.
-- Respect robots.txt and per-domain pacing; don't add code paths that bypass `engine/fetch.py`.
+- Respect robots.txt and per-domain pacing; don't add code paths that bypass `engine/fetch.py`. The only
+  exceptions to robots.txt are the documented APIs in `fetch.API_POLICY_HOSTS`, each approved by the owner
+  with the operator's bot-policy link (today: Wikimedia's Action API, for photos).
 - Taxonomy values come only from `config/taxonomy.yaml`; `tagger.validate()` drops anything else.
 - Timestamps are naive UTC (`db.utcnow()`); API output uses `db.iso()` (Z-suffixed).
 - Run `pytest -q` before committing; tests run offline against `tests/fixtures_transport.py`.

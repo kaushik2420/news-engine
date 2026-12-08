@@ -178,7 +178,7 @@ specific to this story. No cheerleading, no generic advice ("stay informed", "fo
   political persuasion, nothing that exploits a tragedy.
 - photo_query: 2-5 words naming one photographable subject (place, landmark, building, institution, vehicle,
   product, or a named public figure in a public role); null for private individuals, victims, minors, crime,
-  accidents or disasters.
+  accidents or disasters, and never a subject showing identifiable private people (protests, crowds, students).
 
 STORY: {title}
 {body}
@@ -292,7 +292,12 @@ def _validate(raw: dict, arts: list[dict]) -> dict:
 
 
 def _clip(v, n: int) -> str:
-    return re.sub(r"\s+", " ", str(v or "")).strip()[:n]
+    """Normalise spaces and shorten to n characters at a word boundary."""
+    t = re.sub(r"\s+", " ", str(v or "")).strip()
+    if len(t) <= n:
+        return t
+    cut = t[:n + 1].rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return cut or t[:n]
 
 
 def _panels(raw: dict) -> dict:
@@ -530,10 +535,34 @@ async def photo_for(fetcher: Fetcher, story_id: str, query: str | None) -> dict 
     if is_sensitive(tags if isinstance(tags, dict) else {}):
         return None
     try:
-        return await photos.find(fetcher, query)
+        return await photos.find(fetcher, query) or {"url": None, "query": query, "searched": True}
     except Exception as e:                                # a photo is a nice-to-have: never fail the digest
         log.info("photo lookup failed for %s: %s", story_id, e)
         return None
+
+
+async def photos_pending(fetcher: Fetcher, limit: int = 6) -> int:
+    """Worker step: look for photos for recent digests that have a subject but no search yet."""
+    st = db.stories.c
+    now = db.utcnow()
+    with db.get_engine().connect() as c:
+        rows = c.execute(select(st.id, st.digest).where(
+            st.digest_status == "done", st.digest_version >= STRUCTURE_VERSION, st.photo.is_(None),
+            st.updated_at >= now - timedelta(hours=S.settings.digest_window_hours))
+            .order_by(st.ready_at.desc()).limit(limit * 4)).all()
+    todo = [(r.id, (digest_json(r.digest) or {}).get("photo_query")) for r in rows]
+    found = 0
+    for sid, q in todo[:limit]:
+        photo = await photo_for(fetcher, sid, q) if q else {"url": None, "query": None, "searched": True}
+        if photo is None:
+            photo = {"url": None, "query": q, "searched": True}
+        with db.get_engine().begin() as c:
+            vals = {"photo": photo}
+            if photo.get("url"):
+                vals["ready_at"] = db.utcnow()           # the app re-syncs stories that gained a photo
+            c.execute(db.stories.update().where(st.id == sid).values(**vals))
+        found += bool(photo.get("url"))
+    return len(todo[:limit])                            # busy while there is work
 
 
 async def add_panels(fetcher: Fetcher, story_id: str) -> bool:

@@ -19,6 +19,15 @@ from . import settings as S
 
 log = logging.getLogger("engine.fetch")
 ROBOTS_TTL = 6 * 3600
+# Documented APIs whose operators' bot policies allow identified clients, although their robots.txt keeps web
+# crawlers out of the API path. Only the exact API path is exempt; pacing and our User-Agent still apply.
+# Each entry needs the owner's approval and the operator's policy link.
+API_POLICY_HOSTS = {
+    # Wikimedia Robot policy, Action API rules: https://wikitech.wikimedia.org/wiki/Robot_policy
+    # and User-Agent policy: https://foundation.wikimedia.org/wiki/Policy:Wikimedia_Foundation_User-Agent_Policy
+    # Approved by the engine owner on 2026-12-08 for free-licensed story photos (engine/photos.py).
+    "commons.wikimedia.org": "/w/api.php",
+}
 TOTAL_DEADLINE_SEC = 60          # whole request incl. slow-drip bodies; per-read timeouts alone don't bound this
 
 
@@ -82,6 +91,9 @@ class Fetcher:
 
     async def allowed(self, url: str) -> bool:
         if not self.respect_robots:
+            return True
+        p = urlsplit(url)
+        if p.scheme == "https" and API_POLICY_HOSTS.get(p.netloc) == p.path:
             return True
         rp, _ = await self.robots(url)
         return True if rp is None else rp.can_fetch(self.ua, url)

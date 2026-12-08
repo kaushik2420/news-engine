@@ -44,7 +44,7 @@ def _photo_of(r) -> dict | None:
             p = json.loads(p)
         except ValueError:
             return None
-    if not p or not p.get("url"):
+    if not isinstance(p, dict) or not p.get("url"):
         return None
     return {k: p.get(k) for k in ("url", "width", "height", "credit", "author", "license", "license_url",
                                   "source_url", "provider")}

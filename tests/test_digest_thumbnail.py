@@ -581,3 +581,53 @@ def test_journalist_panels_are_cleaned_and_sensitive_stories_get_no_photo(engine
         c.execute(db.stories.update().where(db.stories.c.id == sid).values(tags={"category": ["Technology"]}))
     assert run(digest.photo_for(engine_env["fetcher"], sid, "WhatsApp")) == {"url": "u"}
     assert service.get_story(sid)["hero_image"]["kind"] == "illustration"           # no photo stored yet
+
+
+def test_only_the_documented_wikimedia_api_skips_robots(engine_env):
+    from engine.fetch import Fetcher
+
+    async def check():
+        f = Fetcher(transport=engine_env["fetcher"].client._transport)
+        for root in ("https://commons.wikimedia.org", "http://commons.wikimedia.org"):
+            f._robots[root] = (10 ** 12, _disallow_all(), [])
+        try:
+            api = await f.allowed("https://commons.wikimedia.org/w/api.php?action=query")
+            page = await f.allowed("https://commons.wikimedia.org/w/index.php?title=x")
+            other = await f.allowed("http://commons.wikimedia.org/w/api.php")
+            return api, page, other
+        finally:
+            await f.close()
+    assert run(check()) == (True, False, False)
+
+
+def _disallow_all():
+    import urllib.robotparser
+    rp = urllib.robotparser.RobotFileParser()
+    rp.parse(["User-agent: *", "Disallow: /"])
+    return rp
+
+
+def test_photo_step_searches_each_story_once(engine_env, fake_llm, monkeypatch):
+    from engine import worker
+    full_cycle(engine_env["fetcher"])
+    sid = whatsapp_id()
+    with db.get_engine().begin() as c:
+        dg = digest.digest_json(c.execute(select(db.stories.c.digest).where(db.stories.c.id == sid)).scalar())
+        c.execute(db.stories.update().values(photo={"url": None, "searched": True}))
+        c.execute(db.stories.update().where(db.stories.c.id == sid).values(
+            digest={**dg, "photo_query": "WhatsApp logo"}, digest_version=4, photo=None, tags={"category": ["Technology"]}))
+    seen = []
+
+    async def fake_find(fetcher, q):
+        seen.append(q)
+        return {"url": "https://upload.wikimedia.org/w.jpg", "width": 1200, "height": 700, "credit": "c",
+                "author": "a", "license": "CC0", "license_url": None, "source_url": "s", "provider": "Wikimedia Commons"}
+    monkeypatch.setattr(photos, "find", fake_find)
+    assert run(digest.photos_pending(engine_env["fetcher"])) == 1
+    assert run(digest.photos_pending(engine_env["fetcher"])) == 0 and seen == ["WhatsApp logo"]
+    assert service.get_story(sid)["hero_image"] == {"kind": "photo", "url": "https://upload.wikimedia.org/w.jpg",
+                                                    "width": 1200, "height": 700, "credit": "c", "credit_url": "s"}
+    with db.get_engine().begin() as c:
+        c.execute(db.stories.update().where(db.stories.c.id == sid).values(photo=None))
+    assert worker._photo_json_null_to_sql_null() == 0
+    assert digest._clip("Families with carried-over adoption credits", 40) == "Families with carried-over adoption"
