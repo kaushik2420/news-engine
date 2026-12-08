@@ -151,6 +151,7 @@ ONE_OFF_REQUEUES = {                                        # each runs once, on
     "2026-12-08-clean-meta": _clean_meta_in_stored_digests,
     "2026-12-08-retry-copy-failures-2": _retry_todays_copy_failures,
     "2026-12-08-clean-meta-2": _clean_meta_in_stored_digests,
+    "2026-12-08-retry-copy-failures-3": _retry_todays_copy_failures,
 }
 
 

@@ -67,7 +67,15 @@ def test_copy_guard_rejects_drafts_that_reuse_source_sentences(engine_env, monke
         src = c.execute(select(db.articles.c.summary).where(db.articles.c.story_id == sid)).first().summary
     monkeypatch.setattr(llm, "available", lambda: True)
     monkeypatch.setattr(llm, "complete_json", lambda *a, **k: {"card_title": "x", "dek": "y", "enough_material": True,
-                                                                "body": src + " " + body_of(250), "key_points": []})
+                                                                "body": src + "\n\n" + body_of(250), "key_points": []})
+    out = run(digest.generate(engine_env["fetcher"], sid))      # the copied sentence is cut, the story kept
+    assert out["status"] == "done"
+    body = service.get_digest(sid)["digest"]["body"]
+    assert not digest._copied(body, [{"text": src}]) and src[:40] not in body
+    with db.get_engine().begin() as c:                          # a draft that is mostly copied still fails
+        c.execute(db.stories.update().where(db.stories.c.id == sid).values(digest=None, digest_status=None))
+    monkeypatch.setattr(llm, "complete_json", lambda *a, **k: {"card_title": "x", "dek": "y", "enough_material": True,
+                                                                "body": src + "\n\n" + body_of(40), "key_points": []})
     out = run(digest.generate(engine_env["fetcher"], sid))
     assert out["status"] == "failed" and "copying" in out["reason"]
     assert service.get_story(sid)["digest_status"] == "unavailable"
@@ -488,3 +496,11 @@ def test_one_offs_retry_copy_failures_and_clean_stored_meta(engine_env, fake_llm
     assert worker._clean_meta_in_stored_digests() == 1
     assert service.get_story(ids[0])["digest_status"] == "not_ready"
     assert service.get_digest(ids[1])["digest"]["body"] == "Police named him."
+
+
+def test_last_copied_sentences_are_cut_not_the_whole_story():
+    src = [{"text": "The minister said the new rules on electric scooters would come into force across all cities from January next year"}]
+    own = "Scooter riders face new rules from January, the minister announced on Monday. " * 20
+    body = own + "\n\nThe minister said the new rules on electric scooters would come into force across all cities from January next year. Fines will rise."
+    out = digest._drop_copied_sentences(body, src)
+    assert not digest._copied(out, src) and out.endswith("Fines will rise.") and out.startswith("Scooter riders")

@@ -289,6 +289,30 @@ def _copied_runs(body: str, arts: list[dict]) -> list[str]:
     return sorted(runs, key=len, reverse=True)
 
 
+def _drop_copied_sentences(body: str, arts: list[dict]) -> str:
+    """Remove the sentences that still carry a copied run, keeping the rest of the story."""
+    runs = _copied_runs(body, arts)
+    if not runs:
+        return body
+    out = []
+    for p in body.split("\n\n"):
+        sents = re.split(r"(?<=[.!?])\s+", p.strip())
+        kept = []
+        for s in sents:
+            sw = " ".join(re.findall(r"\w+", s.lower()))
+            if not any(_overlaps(sw, r) for r in runs):
+                kept.append(s)
+        if kept:
+            out.append(" ".join(kept))
+    return "\n\n".join(out)
+
+
+def _overlaps(sentence_words: str, run: str) -> bool:
+    """True if the sentence holds any 15-word stretch of the copied run."""
+    w = run.split()
+    return any(" ".join(w[i:i + 15]) in sentence_words for i in range(max(1, len(w) - 14)))
+
+
 def _copied(body: str, arts: list[dict]) -> bool:
     """Guard: reject a digest that reproduces any 15-word run (one quote under 15 words is allowed) from the source text."""
     return bool(_copied_runs(body, arts))
@@ -370,9 +394,14 @@ async def _write(fetcher: Fetcher, story_id: str) -> dict:
                              "opening, a different order, your own sentence shapes. Names, figures and places stay "
                              "exact; nothing else may follow the source's phrasing.")
     runs = _copied_runs(dg["body"], arts)
-    if runs:                                            # the copied text goes to the log only, never to API output
-        log.info("digest %s kept copying (%d runs), longest %d words", story_id, len(runs), len(runs[0].split()))
-        return _store(story_id, None, "failed", "draft kept copying source text")
+    if runs:                                            # last resort: cut the sentences that still copy
+        trimmed = _drop_copied_sentences(dg["body"], arts)
+        enough = _words(trimmed) >= max(120, int(cfg.digest_min_words * 0.5))
+        log.info("digest %s kept copying (%d runs, longest %d words); %s", story_id, len(runs),
+                 len(runs[0].split()), "trimmed those sentences" if enough and not _copied(trimmed, arts) else "failed")
+        if not enough or _copied(trimmed, arts):
+            return _store(story_id, None, "failed", "draft kept copying source text")
+        dg["body"] = trimmed
     for f in ("body", "why_it_matters", "dek"):
         if _meta(dg.get(f) or ""):
             dg[f] = _drop_meta_sentences(dg[f])
